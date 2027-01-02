@@ -89,7 +89,7 @@ function validCandidate(candidate: Candidate | null): candidate is Candidate {
 }
 
 function namedVoiceProvider(candidate: Candidate): boolean {
-  return typeof candidate.voice_provider === 'string' && /^(gemini_live|gpt_live|grok_live)\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
+  return typeof candidate.voice_provider === 'string' && /^(gemini_live|gpt_live|grok_live|gpt_live_subscription|grok_live_subscription)\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
 }
 
 interface TranscriptTurn {
@@ -411,8 +411,8 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
   const voicePending = voiceStatusKnown && status.voice_restart_required && !status.voice_allowed && !status.voice_available;
   const namedVoice = candidate !== null && namedVoiceProvider(candidate);
   const provider = namedVoice ? candidate?.voice_provider : null;
-  const gemini = provider?.startsWith('gemini_live.') === true;
-  const grok = provider?.startsWith('grok_live.') === true;
+  const gptSubscription = provider?.startsWith('gpt_live_subscription.') === true;
+  const grokSubscription = provider?.startsWith('grok_live_subscription.') === true;
   const canRevokeVoice = voiceStatusKnown && (status.voice_allowed || status.voice_restart_required);
   const canAllowVoice = voiceStatusKnown && namedVoice && status.voice_eligible === true &&
     typeof status.voice_confirmation === 'string' && status.voice_confirmation.length > 0 &&
@@ -425,7 +425,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
     clearTranscript();
     void action(() => post('/voice-consent', allow ? {
       allow_voice: true, provider, voice_confirmation: status.voice_confirmation,
-      confirm_provider: gemini || grok,
+      confirm_provider: !gptSubscription,
     } : { allow_voice: false }));
   };
   const summary = active && status.chat_allowed && voiceAllowed ? status.summary : null;
@@ -648,7 +648,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
             <p aria-live="polite">{t(voiceAllowed ? 'telegram_account.voice.allowed' :
               voicePending ? 'telegram_account.voice.restart_required' :
               canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
-            {canAllowVoice && <p className="text-xs text-pc-fg-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
+            {canAllowVoice && <p className="text-xs text-pc-fg-muted">{t(gptSubscription ? 'telegram_account.voice.request_help' : grokSubscription ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.api_help')}</p>}
             {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
             {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
             {status.chat_allowed && voiceAllowed && <div className="space-y-2 border-t border-pc-border pt-3">
