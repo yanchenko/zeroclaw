@@ -7458,7 +7458,7 @@ mod tests {
     }
 
     #[test]
-    fn document_descriptor_accepts_only_bounded_plain_text_bytes() {
+    fn document_descriptor_validates_bounded_text_and_pdf_bytes() {
         let doc = DeferredMediaDescriptor::document(7, 128, 128, "text/markdown").unwrap();
         assert_eq!(doc.kind(), DeferredMediaKind::Document);
         let attachment = doc.attachment(b"# heading\nvalid\ttext".to_vec()).unwrap();
@@ -7467,7 +7467,28 @@ mod tests {
         for data in [vec![], vec![0xff], vec![0], vec![0x1b], vec![b'x'; 129]] {
             assert!(doc.attachment(data).is_err());
         }
-        assert!(DeferredMediaDescriptor::document(7, 128, 128, "application/pdf").is_err());
+        for (mime, name, bytes) in [
+            ("text/csv", "attachment.csv", b"name,value\nexample,42".as_slice()),
+            ("application/json", "attachment.json", br#"{"value":42}"#.as_slice()),
+            (
+                "application/pdf",
+                "attachment.pdf",
+                include_bytes!("../../../tests/fixtures/test_document.pdf").as_slice(),
+            ),
+        ] {
+            let size = bytes.len() as i64;
+            let descriptor = DeferredMediaDescriptor::document(7, size, size, mime).unwrap();
+            let attachment = descriptor.attachment(bytes.to_vec()).unwrap();
+            assert_eq!(attachment.file_name, name);
+            assert_eq!(attachment.mime_type.as_deref(), Some(mime));
+            assert_eq!(attachment.data, bytes);
+            assert!(descriptor.attachment(vec![0]).is_err());
+        }
+        let pdf = DeferredMediaDescriptor::document(7, 128, 128, "application/pdf").unwrap();
+        assert!(pdf.attachment(b"not a PDF".to_vec()).is_err());
+        assert!(pdf.attachment(vec![0; 129]).is_err());
+        assert!(doc.attachment(b"%PDF-1.7\n".to_vec()).is_err());
+        assert!(DeferredMediaDescriptor::document(7, 128, 128, "application/octet-stream").is_err());
         assert!(DeferredMediaDescriptor::document(7, 128, 3_000_000, "text/plain").is_err());
     }
 

@@ -1682,7 +1682,7 @@ mod tests {
             let mut raw = raw_fixture(now());
             raw["message"]["content"] = serde_json::json!({
                 "@type": "messageDocument",
-                "document": {"@type":"document","mime_type":"text/plain","file_name":"../../untrusted.txt","document":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}},
+                "document": {"@type":"document","mime_type":"application/pdf","file_name":"../../untrusted.pdf","document":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}},
                 "caption":{"@type":"formattedText","text":"read this","entities":[]}
             });
             let mut wrong = raw.clone();
@@ -1693,7 +1693,7 @@ mod tests {
             assert!(capture_actor_message(&source, &channel, window, now()).is_err());
             assert_eq!(source.body_calls.get(), 0);
             let mut wrong = raw.clone();
-            wrong["message"]["content"]["document"]["mime_type"] = "application/pdf".into();
+            wrong["message"]["content"]["document"]["mime_type"] = "application/octet-stream".into();
             let wire = wrong.to_string();
             let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
             let window = channel.begin_selective_receive_for(epoch).unwrap();

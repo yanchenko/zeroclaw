@@ -3566,6 +3566,8 @@ async fn telegram_account_photo_without_vision_does_not_download() {
 struct DocumentModelProvider {
     native_tools: bool,
     reference: String,
+    encoding: &'static str,
+    expected_tool_result: String,
     calls: StdMutex<Vec<Vec<(String, String)>>>,
     block_after_read: bool,
     read_started: tokio::sync::Notify,
@@ -3644,7 +3646,7 @@ impl ModelProvider for DocumentModelProvider {
                 tool_calls: vec![zeroclaw_providers::ToolCall {
                     id: "read-doc".into(),
                     name: "file_read".into(),
-                    arguments: serde_json::json!({"path": self.reference}).to_string(),
+                    arguments: serde_json::json!({"path": self.reference, "encoding": self.encoding}).to_string(),
                     extra_content: None,
                 }],
                 usage: None,
@@ -3656,7 +3658,7 @@ impl ModelProvider for DocumentModelProvider {
                     request
                         .messages
                         .iter()
-                        .any(|m| m.content.contains("private document fixture bytes"))
+                        .any(|m| m.content.contains(&self.expected_tool_result))
                 );
                 self.read_started.notify_one();
                 return std::future::pending().await;
@@ -3687,25 +3689,43 @@ impl ::zeroclaw_api::attribution::Attributable for DocumentModelProvider {
 #[cfg(feature = "channel-telegram-account")]
 #[tokio::test]
 async fn telegram_account_document_requires_selected_native_reader_and_exact_path() {
-    for (native_tools, reader, deny_path, revoke, retire_after_read) in [
-        (true, true, false, false, None),
-        (false, true, false, false, None),
-        (true, false, false, false, None),
-        (true, true, true, false, None),
-        (true, true, false, true, None),
-        (true, true, false, false, Some(false)), // revoke Chat after successful read
-        (true, true, false, false, Some(true)),  // delete exact document after successful read
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    for (pdf, native_tools, reader, deny_path, revoke, retire_after_read) in [
+        (false, true, true, false, false, None), // preserve UTF-8 reader behavior
+        (true, true, true, false, false, None), // binary reads round-trip PDF bytes
+        (true, false, true, false, false, None),
+        (true, true, false, false, false, None),
+        (true, true, true, true, false, None),
+        (true, true, true, false, true, None),
+        (true, true, true, false, false, Some(false)), // revoke Chat after successful read
+        (false, true, true, false, false, Some(true)), // delete exact document after successful read
     ] {
         let dir = crate::telegram_account::private_test_dir();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
-        let data = b"private document fixture bytes".to_vec();
-        let name = zeroclaw_tools::embedded_resource::content_hash_name(&data, "txt");
+        let (data, extension, mime, encoding) = if pdf {
+            (
+                include_bytes!("../../../../../tests/fixtures/test_document.pdf").to_vec(),
+                "pdf",
+                "application/pdf",
+                "base64",
+            )
+        } else {
+            (b"private document fixture bytes".to_vec(), "txt", "text/plain", "utf8")
+        };
+        let expected_tool_result = if pdf {
+            STANDARD.encode(&data)
+        } else {
+            String::from_utf8(data.clone()).unwrap()
+        };
+        let name = zeroclaw_tools::embedded_resource::content_hash_name(&data, extension);
         let reference = format!("uploads/{name}");
         let provider = Arc::new(DocumentModelProvider {
             native_tools,
             reference: reference.clone(),
+            encoding,
+            expected_tool_result: expected_tool_result.clone(),
             calls: StdMutex::new(Vec::new()),
             block_after_read: retire_after_read.is_some(),
             read_started: tokio::sync::Notify::new(),
@@ -3760,7 +3780,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             7,
             data.len() as i64,
             data.len() as i64,
-            "text/plain",
+            mime,
         )
         .unwrap();
         let msg = f
@@ -3851,14 +3871,14 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
                 assert!(
                     !calls[0]
                         .iter()
-                        .any(|(_, text)| text.contains("private document fixture bytes"))
+                        .any(|(_, text)| text.contains(&expected_tool_result))
                 );
                 assert!(
                     calls
                         .iter()
                         .skip(1)
                         .flatten()
-                        .any(|(_, text)| text.contains("private document fixture bytes")),
+                        .any(|(_, text)| text.contains(&expected_tool_result)),
                     "real file_read tool result must reach the model"
                 );
             } else {
