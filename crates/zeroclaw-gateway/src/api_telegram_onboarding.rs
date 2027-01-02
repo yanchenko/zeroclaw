@@ -400,13 +400,13 @@ fn confirmed_profile(
     existing: Option<&TelegramAccountConfig>,
 ) -> TelegramAccountConfig {
     TelegramAccountConfig {
-        enabled: true,
+        enabled: existing.is_some_and(|profile| profile.enabled),
         account_generation: scope.account_generation,
         self_id: scope.self_id,
         api_id: scope.api_id,
         native_library: scope.native_library.to_string_lossy().into_owned(),
         state_directory: scope.state_directory.to_string_lossy().into_owned(),
-        voice_provider: scope.voice_provider.clone(),
+        voice_provider: existing.and_then(|profile| profile.voice_provider.clone()),
         excluded_tools: existing.map_or_else(Vec::new, |profile| profile.excluded_tools.clone()),
         stream_mode: existing.map_or_else(Default::default, |profile| profile.stream_mode),
         trusted_dm_users: existing
@@ -1023,7 +1023,6 @@ mod tests {
             native_library: "/trusted/tdlib.so".into(),
             native_digest: [0; 32],
             state_directory: "/private/account".into(),
-            voice_provider: None,
         };
         let confirmation: Confirmation =
             serde_json::from_str(r#"{"setup_id":"fixture","allow_chat":false}"#).unwrap();
@@ -1062,7 +1061,7 @@ mod tests {
             "owner verification does not enable the channel"
         );
         assert_eq!(profile.account_generation, scope.account_generation);
-        assert_eq!(profile.voice_provider, scope.voice_provider);
+        assert_eq!(profile.voice_provider, existing.voice_provider);
         assert_eq!(
             profile.web_vault.as_deref(),
             Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT)

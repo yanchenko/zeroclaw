@@ -1,7 +1,7 @@
 //! The local web onboarding controller, shared by the daemon's gateway and
 //! channel supervisor. Neither HTTP handlers nor agent tools own Native.
 #[cfg(feature = "native-calls")]
-use super::web_vault::{SummaryGrant, clear_summary_grant_marker};
+use super::web_vault::SummaryGrant;
 use super::{
     DiscoveredEnrollment, EnrollmentScope, ExistingSessionParameters, LoginPrompt, LoginPromptKind,
     NativeAccountHost, NativeHostControl, ShutdownStatus, VoiceEngineFactory,
@@ -9,7 +9,7 @@ use super::{
     enrollment::{AuthenticatedEnrollment, authenticate_local_enrollment},
     web_vault::{
         PendingCredentials, VAULT_FORMAT, Vault, VaultRecord, VoiceGrant, clear_grant_marker,
-        clear_voice_grant_marker, new_database_key, private_dir,
+        clear_summary_grant_marker, clear_voice_grant_marker, new_database_key, private_dir,
     },
 };
 use anyhow::{Result, ensure};
@@ -113,7 +113,8 @@ fn revoke_remembered(config_dir: &Path, scope: &EnrollmentScope) -> Result<()> {
     Ok(())
 }
 fn revoke_remembered_voice(config_dir: &Path, scope: &EnrollmentScope) -> Result<()> {
-    let marker = clear_voice_grant_marker(&scope.state_directory);
+    let marker = clear_voice_grant_marker(&scope.state_directory)
+        .and_then(|_| clear_summary_grant_marker(&scope.state_directory));
     let protected = Vault::open(config_dir, &scope.state_directory, &scope.alias)
         .and_then(|vault| vault.revoke_voice_record(scope));
     ensure!(
@@ -133,22 +134,46 @@ fn scope_matches(config: &Config, scope: &EnrollmentScope) -> Result<()> {
     Ok(())
 }
 
+fn scope_bound(config: &Config, scope: &EnrollmentScope) -> Result<()> {
+    exact_owner(config, &scope.alias, Some(&scope.agent))?;
+    scope.validate_bound_config(config)?;
+    ensure!(
+        operator_still_allowed(config, &scope.operator),
+        "Telegram local operator no longer authorized"
+    );
+    Ok(())
+}
+
+fn selected_voice<'a>(config: &'a Config, alias: &str) -> Option<&'a SpeechToSpeechProviderRef> {
+    config
+        .channels
+        .telegram_account
+        .get(alias)?
+        .voice_provider
+        .as_ref()
+}
+
 /// Recompute the exact typed provider binding from local configuration.
 /// No credential is exposed, refreshed, imported, or sent by onboarding.
 #[cfg(feature = "native-calls")]
 async fn voice_binding(config: &Config, scope: &EnrollmentScope) -> Result<VoiceGrant> {
+    let selected = selected_voice(config, &scope.alias)
+        .ok_or_else(|| anyhow::Error::msg("Telegram voice provider absent"))?;
+    voice_binding_for(config, selected).await
+}
+
+#[cfg(feature = "native-calls")]
+async fn voice_binding_for(
+    config: &Config,
+    selected: &SpeechToSpeechProviderRef,
+) -> Result<VoiceGrant> {
     use super::web_vault::VoiceCredentialKind;
     use sha2::{Digest, Sha256};
     use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
-
     ensure!(
         !(config.proxy.enabled && config.proxy.has_any_proxy_url()),
         "Telegram voice proxy unsupported"
     );
-    let selected = scope
-        .voice_provider
-        .as_ref()
-        .ok_or_else(|| anyhow::Error::msg("Telegram voice provider absent"))?;
     let (name, config_digest, account_binding, credential_kind) = match config
         .providers
         .speech_to_speech
@@ -316,6 +341,14 @@ async fn voice_binding(_config: &Config, _scope: &EnrollmentScope) -> Result<Voi
 /// configuration revision (or is performing an explicit full preflight).
 /// Recheck only the current durable marker and local account/profile here;
 /// an already-loaded native image does not need rehashing every poll.
+#[cfg(not(feature = "native-calls"))]
+async fn voice_binding_for(
+    _config: &Config,
+    _selected: &SpeechToSpeechProviderRef,
+) -> Result<VoiceGrant> {
+    anyhow::bail!("Telegram Voice unavailable")
+}
+
 async fn inspect_voice_grant(
     config: &Config,
     scope: &EnrollmentScope,
@@ -373,7 +406,6 @@ struct SetupPlan {
     existing_vault: Option<String>,
     peer_policy: Vec<(String, serde_json::Value)>,
     state: PathBuf,
-    voice_provider: Option<SpeechToSpeechProviderRef>,
     config_dir: PathBuf,
 }
 /// The configured TDLib library is absent. Other setup failures remain private.
@@ -455,15 +487,6 @@ fn build_plan(config: &Config, alias: &str, agent: Option<&str>) -> Result<Setup
     // A default-off slot may already contain a local path and named provider.
     // It is not an existing enrollment until an actual identity was saved.
     let existing = profile.filter(|p| p.account_generation != 0);
-    if agent.is_some()
-        && let Some(profile) = profile
-        && let Some(selected) = &profile.voice_provider
-    {
-        ensure!(
-            config.providers.speech_to_speech.find(selected).is_some(),
-            "Telegram selected voice provider unavailable"
-        );
-    }
     // Native code paths are not accepted from an HTTP request. Reuse an
     // explicitly configured local profile or the installed trusted location.
     let library = config.telegram_account_native_library_path(alias);
@@ -552,7 +575,6 @@ fn build_plan(config: &Config, alias: &str, agent: Option<&str>) -> Result<Setup
         existing_vault: profile.and_then(|p| p.web_vault.clone()),
         peer_policy,
         state,
-        voice_provider: profile.and_then(|p| p.voice_provider.clone()),
         config_dir: config_dir(config)?.canonicalize()?,
     })
 }
@@ -612,9 +634,7 @@ impl SetupPlan {
     fn same_binding(&self, current: &Self) -> bool {
         self.same_authentication(current)
             && self.agent == current.agent
-            && (self.agent.is_none()
-                || (self.peer_policy == current.peer_policy
-                    && self.voice_provider == current.voice_provider))
+            && (self.agent.is_none() || self.peer_policy == current.peer_policy)
     }
 
     fn current(&self, config: &Config) -> Result<Self> {
@@ -788,6 +808,9 @@ pub struct SetupStatus {
     pub chat_allowed: bool,
     pub chat_consent_after_binding: bool,
     pub proactive_text_allowed: bool,
+    pub channel_enabled: bool,
+    pub voice_provider: Option<SpeechToSpeechProviderRef>,
+    pub voice_requested: bool,
     pub voice_allowed: bool,
     pub voice_available: bool,
     pub voice_eligible: bool,
@@ -1119,15 +1142,21 @@ impl WebAccountController {
             lifecycle,
         });
         Self::recheck_draft(&mut state, &config, revision, replacing);
-        let Some(draft) = state.draft.as_mut().filter(|draft| draft.auth_only()) else {
+        let bound_disabled = state.phase == "bound_disabled";
+        let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|draft| draft.auth_only() || bound_disabled)
+        else {
             return Ok(());
         };
         // A QR/GetMe result received during the gap can now be persisted under
         // the newly adopted authority, after exact pending-scope revalidation.
-        if draft
-            .check_pending()
-            .and_then(|_| draft.persist_auth_checkpoint())
-            .is_err()
+        if draft.auth_only()
+            && draft
+                .check_pending()
+                .and_then(|_| draft.persist_auth_checkpoint())
+                .is_err()
         {
             Self::retire_draft(&mut state);
             return Ok(());
@@ -1191,7 +1220,7 @@ impl WebAccountController {
             .authenticated
             .as_ref()
             .is_some_and(|auth| !auth.is_current())
-            || matches!(phase, "confirm_owner" | "starting")
+            || matches!(phase, "confirm_owner" | "starting" | "bound_disabled")
                 && draft
                     .candidate
                     .as_ref()
@@ -1199,11 +1228,23 @@ impl WebAccountController {
         let stale = if candidate_expired || !operator_still_allowed(config, &draft.operator) {
             true
         } else if generation_closed || draft.config_revision != Some(revision) {
-            let published = phase == "starting"
+            let published = matches!(phase, "starting" | "bound_disabled")
                 && draft
                     .record
                     .as_ref()
-                    .is_some_and(|record| scope_matches(config, &record.scope).is_ok());
+                    .is_some_and(|record| scope_bound(config, &record.scope).is_ok());
+            if published {
+                let enabled = draft
+                    .record
+                    .as_ref()
+                    .and_then(|record| config.channels.telegram_account.get(&record.scope.alias))
+                    .is_some_and(|profile| profile.enabled);
+                state.phase = if enabled {
+                    "starting"
+                } else {
+                    "bound_disabled"
+                };
+            }
             let previous = (!generation_closed || draft.auth_only())
                 && draft
                     .plan
@@ -1354,6 +1395,13 @@ impl WebAccountController {
                 chat_allowed: false,
                 chat_consent_after_binding: draft.plan.chat_consent_after_binding(config),
                 proactive_text_allowed: false,
+                channel_enabled: config
+                    .channels
+                    .telegram_account
+                    .get(&draft.plan.preview.alias)
+                    .is_some_and(|p| p.enabled),
+                voice_provider: selected_voice(config, &draft.plan.preview.alias).cloned(),
+                voice_requested: false,
                 voice_allowed: false,
                 voice_available: false,
                 voice_eligible: false,
@@ -1371,7 +1419,8 @@ impl WebAccountController {
             }
             if !Self::recheck_active_scope(active, config, revision).await {
                 state.phase = "restart_required";
-                return empty_status("unavailable");
+                return disabled_bound_status(config, operator)
+                    .unwrap_or_else(|| empty_status("unavailable"));
             }
             let mut phase = phase;
             if active.control.native_transport_stopped() {
@@ -1433,6 +1482,15 @@ impl WebAccountController {
             let mut result = empty_status(phase);
             result.alias = Some(active.scope.alias.clone());
             result.candidate = Some(active.scope.clone());
+            result.channel_enabled = true;
+            result.voice_provider = selected_voice(config, &active.scope.alias).cloned();
+            result.voice_requested = Vault::open(
+                &active.config_dir,
+                &active.scope.state_directory,
+                &active.scope.alias,
+            )
+            .and_then(|vault| vault.read())
+            .is_ok_and(|record| record.scope == active.scope && record.voice_requested);
             result.chat_allowed = phase == "connected" && active.chat_allowed;
             if matches!(phase, "connected" | "needs_consent") {
                 let current = current_voice_grant(config, &active.scope, &active.config_dir).await;
@@ -1511,7 +1569,7 @@ impl WebAccountController {
             state.phase = phase;
             return result;
         }
-        empty_status(phase)
+        disabled_bound_status(config, operator).unwrap_or_else(|| empty_status(phase))
     }
     pub fn native_library_status(
         &self,
@@ -1952,7 +2010,6 @@ impl WebAccountController {
                         native_library: draft.plan.library.clone(),
                         native_digest: draft.plan.digest,
                         state_directory: draft.plan.state.clone(),
-                        voice_provider: draft.plan.voice_provider.clone(),
                     },
                     backend: VAULT_FORMAT.into(),
                     api_hash: draft.api_hash.to_string(),
@@ -1960,6 +2017,7 @@ impl WebAccountController {
                     chat_allowed: false,
                     proactive_text_allowed: false,
                     grant_nonce: None,
+                    voice_requested: false,
                     voice_grant: None,
                     summary_grant: None,
                 });
@@ -2085,8 +2143,8 @@ impl WebAccountController {
         prepare_config: impl FnOnce(&EnrollmentScope) -> Result<()>,
     ) -> Result<EnrollmentScope> {
         ensure!(
-            allow_chat || !proactive_text_allowed,
-            "Telegram proactive text requires Chat consent"
+            !allow_chat && !proactive_text_allowed,
+            "Telegram messaging consent requires the active verified channel"
         );
         let mut state = self.0.lock().await;
         ensure!(
@@ -2119,42 +2177,31 @@ impl WebAccountController {
             digest_library(&record.scope.native_library)? == record.scope.native_digest,
             "Telegram native trust changed"
         );
-        ensure!(
-            !allow_chat || !draft.plan.chat_consent_after_binding(config),
-            "Telegram restored binding requires consent after verification"
-        );
         prepare_config(&record.scope)?;
         let vault = Vault::open(
             config_dir(config)?,
             &record.scope.state_directory,
             &record.scope.alias,
         )?;
-        // Only explicit saved-credential repair may change the selected
-        // provider, after the exact enrolled identity is reverified. No
-        // positive grant crosses this protected scope change.
-        if vault.record_exists()? && vault.read()?.scope != record.scope {
+        if vault.record_exists()? {
+            let old = vault.read()?;
             ensure!(
-                draft.plan.preview.saved_credentials
-                    && draft.plan.existing == Some(record.scope.enrollment())
-                    && draft.candidate.as_ref().is_some_and(|candidate| {
-                        candidate.enrollment() == record.scope.enrollment()
-                    }),
+                old.scope == record.scope
+                    && old.backend == record.backend
+                    && old.api_hash == record.api_hash
+                    && old.database_key == record.database_key,
                 "Telegram protected scope changed"
             );
-            vault.rebind_voice_provider_after_repair(record)?;
+            record.voice_requested = old.voice_requested;
         }
         clear_voice_grant_marker(&record.scope.state_directory)?;
         record.voice_grant = None;
         record.summary_grant = None;
-        if allow_chat {
-            vault.remember(record, proactive_text_allowed)?;
-        } else {
-            clear_grant_marker(&record.scope.state_directory)?;
-            record.chat_allowed = false;
-            record.proactive_text_allowed = false;
-            record.grant_nonce = None;
-            vault.write(record)?;
-        }
+        clear_grant_marker(&record.scope.state_directory)?;
+        record.chat_allowed = false;
+        record.proactive_text_allowed = false;
+        record.grant_nonce = None;
+        vault.write(record)?;
         let result = record.scope.clone();
         state.phase = "starting";
         Ok(result)
@@ -2535,7 +2582,15 @@ impl WebAccountController {
             active.voice_verified_revision.send_replace(None);
             active.voice_presentation = None;
             let revoked = active.control.revoke_voice_consent().await;
-            let durable = revoke_remembered_voice(&active.config_dir, &active.scope);
+            let durable =
+                revoke_remembered_voice(&active.config_dir, &active.scope).and_then(|_| {
+                    Vault::open(
+                        &active.config_dir,
+                        &active.scope.state_directory,
+                        &active.scope.alias,
+                    )?
+                    .set_voice_requested(&active.scope, false)
+                });
             active.voice_allowed = false;
             active.voice_offer = None;
             if revoked.is_err() || durable.is_err() {
@@ -2611,7 +2666,14 @@ impl WebAccountController {
             .control
             .voice_consent_ticket_current(&presentation.ticket)
             .await?;
-        if vault.remember_voice(&mut record, grant).is_err() {
+        if vault
+            .remember_voice(
+                &mut record,
+                selected.ok_or_else(|| anyhow::Error::msg("Telegram provider absent"))?,
+                grant,
+            )
+            .is_err()
+        {
             if revoke_remembered_voice(&active.config_dir, &active.scope).is_err() {
                 active.voice_verified_revision.send_replace(None);
                 active.control.stop();
@@ -3430,6 +3492,40 @@ impl WebAccountController {
     }
 }
 
+fn disabled_bound_status(config: &Config, operator: &str) -> Option<SetupStatus> {
+    let mut disabled = config
+        .channels
+        .telegram_account
+        .iter()
+        .filter(|(_, profile)| {
+            !profile.enabled
+                && profile.account_generation != 0
+                && profile.web_vault.as_deref() == Some(VAULT_FORMAT)
+        });
+    let (alias, profile) = disabled.next()?;
+    if disabled.next().is_some() {
+        return None;
+    }
+    let record = Vault::open(
+        config_dir(config).ok()?,
+        Path::new(&profile.state_directory),
+        alias,
+    )
+    .ok()?
+    .read()
+    .ok()?;
+    if record.scope.operator != operator || scope_bound(config, &record.scope).is_err() {
+        return None;
+    }
+    let mut status = empty_status("bound_disabled");
+    status.alias = Some(alias.clone());
+    status.authenticated_self_id = Some(record.scope.self_id);
+    status.voice_provider = selected_voice(config, alias).cloned();
+    status.voice_requested = record.voice_requested;
+    status.candidate = Some(record.scope.clone());
+    Some(status)
+}
+
 fn managed_record(config: &Config) -> Result<Option<VaultRecord>> {
     let mut managed = config
         .channels
@@ -3488,6 +3584,9 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         chat_allowed: false,
         chat_consent_after_binding: false,
         proactive_text_allowed: false,
+        channel_enabled: false,
+        voice_provider: None,
+        voice_requested: false,
         voice_allowed: false,
         voice_available: false,
         voice_eligible: false,
@@ -5554,7 +5653,6 @@ mod tests {
                 native_library: plan.library.clone(),
                 native_digest: plan.digest,
                 state_directory: plan.state.clone(),
-                voice_provider: plan.voice_provider.clone(),
             },
             backend: VAULT_FORMAT.into(),
             api_hash: "0123456789abcdef0123456789abcdef".into(),
@@ -5562,6 +5660,7 @@ mod tests {
             chat_allowed: false,
             proactive_text_allowed: false,
             grant_nonce: None,
+            voice_requested: false,
             voice_grant: None,
             summary_grant: None,
         }
@@ -5610,6 +5709,7 @@ mod tests {
             .telegram_account
             .get(&scope.alias)
             .map_or_else(Default::default, |profile| profile.stream_mode);
+        let voice_provider = selected_voice(&cfg, &scope.alias).cloned();
         cfg.channels.telegram_account.insert(
             scope.alias.clone(),
             TelegramAccountConfig {
@@ -5619,7 +5719,7 @@ mod tests {
                 api_id: scope.api_id,
                 native_library: scope.native_library.to_str().unwrap().into(),
                 state_directory: scope.state_directory.to_str().unwrap().into(),
-                voice_provider: scope.voice_provider.clone(),
+                voice_provider,
                 excluded_tools,
                 stream_mode,
                 trusted_dm_users: Vec::new(),
@@ -5744,7 +5844,7 @@ mod tests {
 
     #[tokio::test]
     async fn published_scope_changes_cancel_pending_qr_without_status_poll() {
-        for change in [0, 1, 2] {
+        for change in [0, 2] {
             let (_dir, cfg) = fixture();
             let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
             let (mut draft, _tx) = draft(&cfg);
@@ -5769,16 +5869,7 @@ mod tests {
             let own = controller.status(&live.handle(), "shared-operator").await;
             assert!(own.qr_matrix.is_some());
             let mut changed = cfg;
-            if change == 1 {
-                changed
-                    .channels
-                    .telegram_account
-                    .get_mut("private")
-                    .unwrap()
-                    .voice_provider = Some(SpeechToSpeechProviderRef::new(
-                    "gpt_live_subscription.changed",
-                ));
-            } else if change == 2 {
+            if change == 2 {
                 changed.agents.get_mut("agent").unwrap().channels.clear();
                 changed.agents.insert(
                     "other".into(),
@@ -5938,7 +6029,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_saved_repair_rebinds_only_selected_voice_provider_after_confirmation() {
+    async fn saved_repair_keeps_exact_identity_and_rejects_other_credentials_after_voice_change() {
         use zeroclaw_config::providers::GptLiveSubscriptionSpeechProviderConfig;
         for old_selection in [
             None,
@@ -5978,8 +6069,9 @@ mod tests {
                 vault
                     .remember_voice(
                         &mut old,
+                        &provider,
                         VoiceGrant {
-                            provider: Some(provider),
+                            provider: Some(provider.clone()),
                             profile: "openai-codex:old".into(),
                             credential_kind: None,
                             config_digest: [1; 32],
@@ -5997,9 +6089,9 @@ mod tests {
                 .get_mut("private")
                 .unwrap()
                 .voice_provider = Some(selected.clone());
-            // Repair may inspect the same saved identity, but activation cannot
-            // reuse the old provider's protected scope or consent.
-            assert!(old.scope.validate_config(&current).is_err());
+            // Selecting another voice provider does not change the protected
+            // saved identity or the text authorization.
+            assert!(old.scope.validate_config(&current).is_ok());
             let setup = plan(&current, "private", "agent").unwrap();
             let mut reassign = current.clone();
             reassign.agents.get_mut("agent").unwrap().channels.clear();
@@ -6045,7 +6137,7 @@ mod tests {
             }
             assert!(
                 controller
-                    .confirm(&current, "shared-operator", "setup-fixture", true, |_| Ok(
+                    .confirm(&current, "shared-operator", "setup-fixture", false, |_| Ok(
                         ()
                     ))
                     .await
@@ -6063,7 +6155,7 @@ mod tests {
                     .unwrap()
                     .database_key[0] ^= 1;
             }
-            let allow_chat = old_selection.is_none();
+            let allow_chat = false;
             let confirmed = controller
                 .confirm(
                     &current,
@@ -6074,10 +6166,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(confirmed.voice_provider, Some(selected));
-            let mut only_provider = old.scope.clone();
-            only_provider.voice_provider = confirmed.voice_provider.clone();
-            assert_eq!(confirmed, only_provider);
+            assert_eq!(confirmed, old.scope);
             let persisted = vault.read().unwrap();
             assert_eq!(persisted.scope, confirmed);
             assert_eq!(persisted.api_hash, old.api_hash);
@@ -6279,19 +6368,19 @@ mod tests {
         }
         assert!(
             controller
-                .confirm(&cfg, "other-operator", "setup-fixture", true, |_| Ok(()))
+                .confirm(&cfg, "other-operator", "setup-fixture", false, |_| Ok(()))
                 .await
                 .is_err()
         );
         assert!(
             controller
-                .confirm(&cfg, "shared-operator", "wrong", true, |_| Ok(()))
+                .confirm(&cfg, "shared-operator", "wrong", false, |_| Ok(()))
                 .await
                 .is_err()
         );
         assert!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| {
+                .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| {
                     anyhow::bail!("fixture config authorization denied")
                 })
                 .await
@@ -6310,8 +6399,8 @@ mod tests {
                     &cfg,
                     "shared-operator",
                     "setup-fixture",
-                    true,
-                    true,
+                    false,
+                    false,
                     |_| Ok(())
                 )
                 .await
@@ -6326,12 +6415,12 @@ mod tests {
         .unwrap();
         let persisted = vault.read().unwrap();
         assert_eq!(persisted.scope, scope);
-        assert!(persisted.proactive_text_allowed);
+        assert!(!persisted.proactive_text_allowed);
         assert!(persisted.voice_grant.is_none());
-        assert!(vault.remembered(&persisted));
+        assert!(!vault.remembered(&persisted));
         assert!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+                .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))
                 .await
                 .is_err()
         );
@@ -6344,14 +6433,14 @@ mod tests {
         controller
             .confirmation_failed("shared-operator", "wrong")
             .await;
-        assert!(vault.remembered(&vault.read().unwrap()));
+        assert!(!vault.remembered(&vault.read().unwrap()));
         controller
             .confirmation_failed("shared-operator", "setup-fixture")
             .await;
         assert!(!vault.remembered(&vault.read().unwrap()));
         assert_eq!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+                .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))
                 .await
                 .unwrap(),
             scope
@@ -6385,9 +6474,7 @@ mod tests {
             .telegram_account
             .get_mut("private")
             .unwrap()
-            .voice_provider = Some(SpeechToSpeechProviderRef::new(
-            "gpt_live_subscription.changed",
-        ));
+            .self_id = 99;
         assert!(!controller.has_claim_candidate(&changed).await);
         assert!(
             controller
@@ -6441,7 +6528,7 @@ mod tests {
             state.draft = Some(first);
         }
         let scope = controller
-            .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+            .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))
             .await
             .unwrap();
         // Config was never published. Reopen the controller after dropping
@@ -6466,7 +6553,7 @@ mod tests {
         .unwrap();
         let unchanged = vault.read().unwrap();
         assert_eq!(unchanged.scope, scope);
-        assert!(vault.remembered(&unchanged));
+        assert!(!vault.remembered(&unchanged));
         assert_eq!(
             resumed_controller
                 .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))

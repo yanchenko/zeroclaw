@@ -20790,12 +20790,6 @@ impl TelegramAccountConfig {
             self.web_vault.as_deref() == Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT),
             "enabled Telegram account requires the local onboarding vault"
         );
-        if let Some(selected) = &self.voice_provider {
-            anyhow::ensure!(
-                config.providers.speech_to_speech.find(selected).is_some(),
-                "Telegram account named voice provider unavailable"
-            );
-        }
         Ok(())
     }
 }

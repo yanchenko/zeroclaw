@@ -13,10 +13,7 @@ use zeroclaw_config::{providers::SpeechToSpeechProviderRef, schema::Config, secr
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) use zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT as VAULT_FORMAT;
-#[cfg(all(
-    feature = "web-onboarding",
-    any(feature = "native-calls", all(test, unix))
-))]
+#[cfg(feature = "web-onboarding")]
 pub(super) use zeroclaw_config::telegram_account::clear_summary_grant_marker;
 pub(super) use zeroclaw_config::telegram_account::private_dir;
 #[cfg(feature = "web-onboarding")]
@@ -37,8 +34,6 @@ pub struct EnrollmentScope {
     pub native_library: PathBuf,
     pub native_digest: [u8; 32],
     pub state_directory: PathBuf,
-    #[serde(default)]
-    pub voice_provider: Option<SpeechToSpeechProviderRef>,
 }
 impl EnrollmentScope {
     pub fn enrollment(&self) -> AccountEnrollment {
@@ -54,12 +49,24 @@ impl EnrollmentScope {
     /// declaration. Operator liveness/entitlement are the controller's
     /// separate authorization decisions, not granted by this lookup.
     pub fn validate_config(&self, config: &Config) -> Result<()> {
-        let profile = config.telegram_account_web_profile(&self.alias, &self.agent)?;
-        self.validate_repair_profile(profile)?;
+        config.telegram_account_web_profile(&self.alias, &self.agent)?;
+        self.validate_bound_config(config)
+    }
+
+    /// A saved, verified identity can remain bound while its channel is disabled.
+    /// This proves identity only, not permission to start a native actor.
+    pub(super) fn validate_bound_config(&self, config: &Config) -> Result<()> {
+        let profile = config
+            .channels
+            .telegram_account
+            .get(&self.alias)
+            .ok_or_else(|| anyhow::Error::msg("Telegram managed profile absent"))?;
         ensure!(
-            profile.voice_provider == self.voice_provider,
-            "Telegram protected enrollment voice provider changed"
+            profile.web_vault.as_deref() == Some(VAULT_FORMAT)
+                && config.telegram_account_owner(&self.alias)? == self.agent,
+            "Telegram managed profile owner mismatch"
         );
+        self.validate_repair_profile(profile)?;
         ensure!(
             config.telegram_account_bound_peer(&self.alias)? == Some(self.owner_id),
             "Telegram verified peer is not bound"
@@ -141,6 +148,9 @@ pub(super) struct VaultRecord {
     #[serde(default)]
     pub proactive_text_allowed: bool,
     pub grant_nonce: Option<String>,
+    /// Operator intent only, never a permission without the exact positive marker.
+    #[serde(default)]
+    pub voice_requested: bool,
     #[serde(default)]
     pub voice_grant: Option<VoiceGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,9 +315,11 @@ impl Vault {
 
     pub fn read(&self) -> Result<VaultRecord> {
         let bytes = self.read_bytes()?;
-        let record: VaultRecord = serde_json::from_slice(&bytes)
+        let mut record: VaultRecord = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::Error::msg("Telegram vault malformed"))?;
         ensure!(self.scope_matches(&record), "Telegram vault scope mismatch");
+        // Older records only represented intent through an explicitly stored grant.
+        record.voice_requested |= record.voice_grant.is_some();
         Ok(record)
     }
     fn read_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -335,34 +347,6 @@ impl Vault {
                 "Telegram protected scope changed"
             );
         }
-        self.write_protected(record)
-    }
-
-    /// The paired enrollment controller calls this only after explicit
-    /// saved-credential repair and reverified identity. The provider
-    /// selection can change, but not identity, credentials or grants.
-    #[cfg(feature = "web-onboarding")]
-    pub(super) fn rebind_voice_provider_after_repair(&self, record: &VaultRecord) -> Result<()> {
-        let old = self.read()?;
-        let mut expected = old.scope.clone();
-        expected
-            .voice_provider
-            .clone_from(&record.scope.voice_provider);
-        ensure!(
-            expected == record.scope
-                && old.scope.voice_provider != record.scope.voice_provider
-                && old.backend == record.backend
-                && old.api_hash == record.api_hash
-                && old.database_key == record.database_key
-                && !record.chat_allowed
-                && record.grant_nonce.is_none()
-                && record.voice_grant.is_none()
-                && !self.remembered(&old)
-                && self.remembered_voice(&old).is_none(),
-            "Telegram protected scope changed"
-        );
-        clear_grant_marker(&self.root)?;
-        clear_voice_grant_marker(&self.root)?;
         self.write_protected(record)
     }
 
@@ -529,7 +513,7 @@ impl Vault {
             .voice_grant
             .as_ref()
             .filter(|grant| {
-                Self::voice_grant_matches_scope(record, grant)
+                Self::valid_voice_grant(grant)
                     && self.read().is_ok_and(|current| {
                         current.scope == record.scope
                             && current.voice_grant.as_ref() == Some(*grant)
@@ -539,12 +523,11 @@ impl Vault {
             .cloned()
     }
 
-    fn voice_grant_matches_scope(record: &VaultRecord, grant: &VoiceGrant) -> bool {
+    fn valid_voice_grant(grant: &VoiceGrant) -> bool {
         let Some(provider) = grant.provider.as_ref() else {
             return false;
         };
-        if Some(provider) != record.scope.voice_provider.as_ref() || grant.account_binding.is_none()
-        {
+        if grant.account_binding.is_none() {
             return false;
         }
         let Some((family, alias)) = provider.as_str().split_once('.') else {
@@ -598,20 +581,26 @@ impl Vault {
     }
 
     #[cfg(feature = "web-onboarding")]
-    pub(super) fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
-        self.remember_voice_with_publish(record, grant, atomic_private_write)
+    pub(super) fn remember_voice(
+        &self,
+        record: &mut VaultRecord,
+        selected: &SpeechToSpeechProviderRef,
+        grant: VoiceGrant,
+    ) -> Result<()> {
+        self.remember_voice_with_publish(record, selected, grant, atomic_private_write)
     }
 
     #[cfg(feature = "web-onboarding")]
     fn remember_voice_with_publish(
         &self,
         record: &mut VaultRecord,
+        selected: &SpeechToSpeechProviderRef,
         mut grant: VoiceGrant,
         publish: impl FnOnce(&Path, &str, &[u8]) -> Result<()>,
     ) -> Result<()> {
         self.refresh_protected_record(record)?;
         ensure!(
-            Self::voice_grant_matches_scope(record, &grant),
+            Self::valid_voice_grant(&grant) && grant.provider.as_ref() == Some(selected),
             "Telegram voice grant scope mismatch"
         );
         if clear_voice_grant_marker(&self.root).is_err() {
@@ -624,6 +613,7 @@ impl Vault {
         grant.nonce = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let nonce = grant.nonce.clone();
         record.summary_grant = None;
+        record.voice_requested = true;
         record.voice_grant = Some(grant);
         self.write_protected(record)?;
         if publish(&self.root, "voice-grant", nonce.as_bytes()).is_err() {
@@ -645,6 +635,26 @@ impl Vault {
         ensure!(&record.scope == scope, "Telegram protected scope changed");
         record.voice_grant = None;
         record.summary_grant = None;
+        self.write_protected(&record)
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn set_voice_requested(
+        &self,
+        scope: &EnrollmentScope,
+        requested: bool,
+    ) -> Result<()> {
+        let mut record = self.read()?;
+        ensure!(&record.scope == scope, "Telegram protected scope changed");
+        // This setter never writes a grant or changes Chat. Off retires the
+        // marker and bound recap before storing the local preference.
+        if !requested {
+            clear_voice_grant_marker(&self.root)?;
+            clear_summary_grant_marker(&self.root)?;
+            record.voice_grant = None;
+            record.summary_grant = None;
+        }
+        record.voice_requested = requested;
         self.write_protected(&record)
     }
 
@@ -677,8 +687,7 @@ impl Vault {
             .filter(|grant| {
                 record.grant_nonce.as_ref() == Some(&grant.chat_nonce)
                     && record.voice_grant.as_ref().is_some_and(|voice| {
-                        voice.nonce == grant.voice_nonce
-                            && Self::voice_grant_matches_scope(record, voice)
+                        voice.nonce == grant.voice_nonce && Self::valid_voice_grant(voice)
                     })
                     && self.read().is_ok_and(|current| {
                         current.scope == record.scope
@@ -785,7 +794,6 @@ mod tests {
             native_library: library.clone(),
             native_digest: digest_library(&library).unwrap(),
             state_directory: root.clone(),
-            voice_provider: Some(provider.clone()),
         };
         let mut cfg = Config::default();
         cfg.agents.insert(
@@ -908,9 +916,6 @@ mod tests {
                 native_library: root.join("unloaded-library"),
                 native_digest: [0; 32],
                 state_directory: root.clone(),
-                voice_provider: Some(SpeechToSpeechProviderRef::new(
-                    "gpt_live_subscription.personal",
-                )),
             },
             backend: VAULT_FORMAT.into(),
             api_hash: "fixture-secret".into(),
@@ -918,6 +923,7 @@ mod tests {
             chat_allowed: false,
             proactive_text_allowed: false,
             grant_nonce: None,
+            voice_requested: false,
             voice_grant: None,
             summary_grant: None,
         };
@@ -1009,9 +1015,9 @@ mod tests {
         assert!(!vault.remembered(&vault.read().unwrap()));
         // Voice uses the same two independent positive halves, separate from Chat.
         vault.remember(&mut record, true).unwrap();
-        let provider = record.scope.voice_provider.clone();
+        let provider = SpeechToSpeechProviderRef::new("gpt_live_subscription.personal");
         let grant = || VoiceGrant {
-            provider: provider.clone(),
+            provider: Some(provider.clone()),
             profile: "openai-codex:fixture".into(),
             credential_kind: None,
             config_digest: [7; 32],
@@ -1023,9 +1029,15 @@ mod tests {
         wrong_grant.provider = Some(SpeechToSpeechProviderRef::new(
             "gpt_live_subscription.other",
         ));
-        assert!(vault.remember_voice(&mut record, wrong_grant).is_err());
+        assert!(
+            vault
+                .remember_voice(&mut record, &provider, wrong_grant)
+                .is_err()
+        );
         assert!(vault.remembered(&vault.read().unwrap()));
-        vault.remember_voice(&mut record, grant()).unwrap();
+        vault
+            .remember_voice(&mut record, &provider, grant())
+            .unwrap();
         assert!(vault.read().unwrap().voice_requested);
         assert_eq!(
             vault
@@ -1059,7 +1071,9 @@ mod tests {
         let summary = make_summary(&record);
         vault.remember_summary(&mut record, summary).unwrap();
         let stale_summary = vault.read().unwrap();
-        vault.remember_voice(&mut record, grant()).unwrap();
+        vault
+            .remember_voice(&mut record, &provider, grant())
+            .unwrap();
         assert!(vault.remembered_summary(&stale_summary).is_none());
         assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
         let summary = make_summary(&record);
@@ -1129,7 +1143,9 @@ mod tests {
         assert!(vault.read().unwrap().voice_grant.is_some());
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
         assert!(vault.remembered(&vault.read().unwrap()));
-        vault.remember_voice(&mut record, grant()).unwrap();
+        vault
+            .remember_voice(&mut record, &provider, grant())
+            .unwrap();
         let stale_voice = vault.read().unwrap();
         vault.revoke_voice_record(&record.scope).unwrap();
         let retained = vault.read().unwrap();
@@ -1141,13 +1157,17 @@ mod tests {
         assert!(vault.remembered_voice(&stale_voice).is_none());
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
         assert!(vault.remembered(&vault.read().unwrap()));
-        let failed =
-            vault.remember_voice_with_publish(&mut record, grant(), |root, name, bytes| {
+        let failed = vault.remember_voice_with_publish(
+            &mut record,
+            &provider,
+            grant(),
+            |root, name, bytes| {
                 atomic_private_write(root, name, bytes)?;
                 Err(anyhow::Error::msg(
                     "injected post-rename voice durability failure",
                 ))
-            });
+            },
+        );
         assert!(failed.is_err());
         assert!(!root.join("voice-grant").exists());
         assert!(vault.read().unwrap().voice_grant.is_none());
