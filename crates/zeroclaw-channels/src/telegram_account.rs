@@ -9139,7 +9139,7 @@ mod tests {
             (ordinary, 21, "ordinary owner text", true),
         ] {
             let update = TextUpdate {
-                chat_id: 42,
+                chat_id: ChatId::from_private(42).unwrap(),
                 sender_id: 42,
                 message_id: key,
                 sent_at_secs: date,
@@ -9150,7 +9150,7 @@ mod tests {
             assert_eq!(
                 matches!(
                     channel
-                        .claim_live_user_text(lease.authority(), receipt, update)
+                        .claim_live_user_text(lease.authority(), Box::new(receipt), update)
                         .await
                         .unwrap(),
                     LiveUserTextClaim::Claimed(_)
