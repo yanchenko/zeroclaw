@@ -38,7 +38,9 @@ function fixture() {
     return new Promise<Response>(resolve=>requests.push({path,alias,signal:init?.signal,resolve}));
   };
   const resolve = async (index:number,value:unknown) => act(async()=>{
-    requests[index].resolve(json(value));await flush();
+    const request=requests[index];
+    assert.ok(request);
+    request.resolve(json(value));await flush();
   });
   return {requests,resolve};
 }
@@ -67,7 +69,7 @@ test('Native diagnostic distinguishes a missing library from present but untrust
   let tree!:ReactTestRenderer;
   try {
     await act(async()=>{tree=create(native('private'));await flush();});
-    assert.equal(requests[0].path,root+'/native/status');
+    assert.equal(requests[0]!.path,root+'/native/status');
     await resolve(0,{path:'/missing/libtdjson.so',sha256:null,trusted:false,missing:true});
     assert.match(text(tree),/Missing/);
     assert.match(text(tree),/Install or restore/);
@@ -88,23 +90,23 @@ test('Native diagnostic ignores stale alias and auth results and cancels on unmo
   try {
     await act(async()=>{tree=create(native('first'));await flush();});
     await act(async()=>{tree.update(native('second'));await flush();});
-    assert.equal(requests[0].signal?.aborted,true);
+    assert.equal(requests[0]!.signal?.aborted,true);
     assert.deepEqual(requests.map(({alias})=>alias),['first','second']);
     await resolve(0,{path:'/stale/libtdjson.so',sha256:digest,trusted:true,missing:false});
     assert.doesNotMatch(text(tree),/\/stale\/libtdjson.so|Verified/);
     await act(async()=>{fakeWindow.dispatchEvent(new Event(AUTH_EVENTS.accessLost));await flush();});
-    assert.equal(requests[1].signal?.aborted,true);
+    assert.equal(requests[1]!.signal?.aborted,true);
     await resolve(1,{path:'/denied/libtdjson.so',sha256:digest,trusted:true,missing:false});
     assert.doesNotMatch(text(tree),/\/denied\/libtdjson.so|Verified/);
     await act(async()=>{fakeWindow.dispatchEvent(new Event(AUTH_EVENTS.resumed));await flush();});
-    assert.equal(requests[2].alias,'second');
+    assert.equal(requests[2]!.alias,'second');
     assert.match(text(tree),/Checking/);
     await resolve(2,{path:'/fresh/libtdjson.so',sha256:otherDigest,trusted:true,missing:false});
     assert.match(text(tree),/\/fresh\/libtdjson.so/);
     await act(async()=>{fakeWindow.dispatchEvent(new Event(AUTH_EVENTS.credentialsChanged));await flush();});
     assert.doesNotMatch(text(tree),/\/fresh\/libtdjson.so/);
     await act(async()=>tree.unmount());
-    assert.equal(requests[3].signal?.aborted,true);
+    assert.equal(requests[3]!.signal?.aborted,true);
     await resolve(3,{path:'/late/libtdjson.so',sha256:digest,trusted:true,missing:false});
   } finally { if(tree) await act(async()=>tree.unmount()); }
 });
@@ -114,7 +116,7 @@ test('Native diagnostic reports a failed request and supports a fresh retry', as
   let tree!:ReactTestRenderer;
   try {
     await act(async()=>{tree=create(native('private'));await flush();});
-    await act(async()=>{requests[0].resolve(new Response(null,{status:409}));await flush();});
+    await act(async()=>{requests[0]!.resolve(new Response(null,{status:409}));await flush();});
     assert.match(text(tree),/Unavailable/);
     const retry=tree.root.findAllByType('button').find(n=>n.children.includes('Retry'));
     assert.ok(retry);
