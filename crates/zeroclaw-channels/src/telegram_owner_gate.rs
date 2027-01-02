@@ -869,6 +869,53 @@ mod tests {
     }
 
     #[test]
+    fn album_receipts_commit_all_members_or_none_and_reject_late_members_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("receipts.sqlite");
+        let chat_id = ChatId::new(42).unwrap();
+        let receipt = |message_id| ReceiptKey {
+            account_generation: 1,
+            chat_id,
+            message_id,
+        };
+        let album = |album_id| AlbumReceiptKey {
+            account_generation: 1,
+            chat_id,
+            album_id,
+        };
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert!(store.insert_if_absent(receipt(7)).unwrap());
+        // A conflicting member rolls the entire transaction back, including its album.
+        assert!(
+            !store
+                .insert_album_if_absent(album(-8), &[receipt(8), receipt(7)])
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_album_if_absent(album(-8), &[receipt(8), receipt(9)])
+                .unwrap()
+        );
+        drop(store);
+        let mut store = SqliteStore::open(&db).unwrap();
+        // Same album but entirely new message IDs must not start a second turn.
+        assert!(
+            !store
+                .insert_album_if_absent(album(-8), &[receipt(10), receipt(11)])
+                .unwrap()
+        );
+        assert!(!store.insert_if_absent(receipt(8)).unwrap());
+        assert!(!store.insert_if_absent(receipt(9)).unwrap());
+        // Late-member refusal may not spend a different album's keys.
+        assert!(
+            store
+                .insert_album_if_absent(album(-9), &[receipt(10), receipt(11)])
+                .unwrap()
+        );
+        assert!(store.insert_if_absent(receipt(12)).unwrap());
+    }
+
+    #[test]
     fn signed_chat_id_has_exact_tdlib_bounds() {
         let bound = i64::try_from(INT53_MAX).unwrap();
         for chat in [1, -1, bound, -bound] {

@@ -1618,6 +1618,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn photo_album_projection_keeps_original_members_and_never_projects_guest_body() {
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let mut collector = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut collector = PhotoAlbumCollector::default();
+            for (id, caption) in [(8, "second"), (7, "first")] {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = id.into();
+                raw["message"]["media_album_id"] = "-42".into();
+                raw["message"]["content"] = serde_json::json!({
+                    "@type":"messagePhoto", "photo":{"@type":"photo","has_stickers":false,
+                    "sizes":[{"@type":"photoSize","width":1,"height":1,
+                    "photo":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/ignored"}}}]},
+                    "video":null,"caption":{"@type":"formattedText","text":caption,"entities":[]},
+                    "has_spoiler":false,"is_secret":false
+                });
+                let mut guest = raw.clone();
+                guest["message"]["chat_id"] = 43.into();
+                let wire = guest.to_string();
+                let source = RawFixture {wire: &wire, body_calls: Cell::new(0)};
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+                assert_eq!(source.body_calls.get(), 0);
+                let wire = raw.to_string();
+                let source = RawFixture {wire: &wire, body_calls: Cell::new(0)};
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let ProjectedInbound::AlbumPhoto(member) =
+                    capture_actor_message(&source, &channel, window, now()).unwrap()
+                else { panic!("expected album member") };
+                collector.push(member, start).unwrap();
+            }
+            assert!(collector.take_ready(start).is_empty());
+            collector
+        }).join().unwrap();
+        let groups = collector.take_ready(Instant::now() + Duration::from_secs(1));
+        assert_eq!(groups.len(), 1);
+        let members = &groups[0];
+        assert_eq!(
+            members.iter().map(|m| m.message_id()).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        actor.channel.revoke_native_chat_consent().await.unwrap();
+        assert!(
+            actor
+                .channel
+                .submit_selective_photo_album(groups.into_iter().next().unwrap())
+                .await
+                .is_err()
+        );
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn audio_projection_only_captures_ordinary_owner_voice_or_audio_metadata() {
         let actor = Actor::open().await;
         let channel = actor.channel.clone();
