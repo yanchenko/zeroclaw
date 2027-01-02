@@ -52,6 +52,7 @@ import { profileLevelFromDraft, parseOptionalAllowedTools, parseDenyAllToolsDraf
 import { Badge, Button, ComboBox, Select } from "@/components/ui";
 import type { BadgeTone } from "@/components/ui";
 import { t } from "@/lib/i18n";
+import { AUTH_EVENTS, getOidcSession, getToken, subscribeOidcSession } from "@/lib/auth";
 import {
   ApiError,
   descriptionForPath,
@@ -1904,15 +1905,42 @@ function VoiceProviderSelect({
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (selection === "enum") return;
-    const controller = new AbortController();
-    void listOAuthProfiles(selection, controller.signal)
-      .then(({ profiles }) => {
-        if (!controller.signal.aborted) setProfiles(profiles);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
-      });
-    return () => controller.abort();
+    let controller: AbortController | undefined;
+    let token = getToken();
+    let session = getOidcSession();
+    const load = () => {
+      controller?.abort();
+      const request = new AbortController();
+      controller = request;
+      setProfiles(null);
+      setFailed(false);
+      void listOAuthProfiles(selection, request.signal)
+        .then(({ profiles }) => {
+          if (!request.signal.aborted) setProfiles(profiles);
+        })
+        .catch(() => {
+          if (!request.signal.aborted) setFailed(true);
+        });
+    };
+    const ownerChanged = () => {
+      const nextToken = getToken();
+      const next = getOidcSession();
+      if (token === nextToken && session?.principal_id === next?.principal_id &&
+          session?.provider === next?.provider && session?.admin === next?.admin) return;
+      token = nextToken;
+      session = next;
+      load();
+    };
+    load();
+    const unsubscribe = subscribeOidcSession(ownerChanged);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, ownerChanged);
+    window.addEventListener("storage", ownerChanged);
+    return () => {
+      controller?.abort();
+      unsubscribe();
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, ownerChanged);
+      window.removeEventListener("storage", ownerChanged);
+    };
   }, [selection]);
   const values = selection === "enum" ? entry.enum_variants ?? [] : profiles ?? [];
   const optionalVoice = selection === "enum" && entry.path.endsWith(".voice") &&
