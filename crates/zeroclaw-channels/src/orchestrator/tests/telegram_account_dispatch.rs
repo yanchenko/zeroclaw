@@ -3646,7 +3646,9 @@ impl ModelProvider for DocumentModelProvider {
                 tool_calls: vec![zeroclaw_providers::ToolCall {
                     id: "read-doc".into(),
                     name: "file_read".into(),
-                    arguments: serde_json::json!({"path": self.reference, "encoding": self.encoding}).to_string(),
+                    arguments:
+                        serde_json::json!({"path": self.reference, "encoding": self.encoding})
+                            .to_string(),
                     extra_content: None,
                 }],
                 usage: None,
@@ -3692,7 +3694,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     for (pdf, native_tools, reader, deny_path, revoke, retire_after_read) in [
         (false, true, true, false, false, None), // preserve UTF-8 reader behavior
-        (true, true, true, false, false, None), // binary reads round-trip PDF bytes
+        (true, true, true, false, false, None),  // binary reads round-trip PDF bytes
         (true, false, true, false, false, None),
         (true, true, false, false, false, None),
         (true, true, true, true, false, None),
@@ -3712,7 +3714,12 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
                 "base64",
             )
         } else {
-            (b"private document fixture bytes".to_vec(), "txt", "text/plain", "utf8")
+            (
+                b"private document fixture bytes".to_vec(),
+                "txt",
+                "text/plain",
+                "utf8",
+            )
         };
         let expected_tool_result = if pdf {
             STANDARD.encode(&data)
@@ -3776,13 +3783,9 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
         )
         .await;
         inner.tools_registry = Arc::new(assembled.tools);
-        let descriptor = DeferredMediaDescriptor::document(
-            7,
-            data.len() as i64,
-            data.len() as i64,
-            mime,
-        )
-        .unwrap();
+        let descriptor =
+            DeferredMediaDescriptor::document(7, data.len() as i64, data.len() as i64, mime)
+                .unwrap();
         let msg = f
             .media_candidate(7, "read this file", descriptor)
             .await

@@ -181,10 +181,64 @@ impl OutboundMedia {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocumentFormat {
+    PlainText,
+    Csv,
+    Json,
+    Pdf,
+}
+impl DocumentFormat {
+    fn from_mime(mime: &str) -> Option<Self> {
+        match mime {
+            "text/plain" | "text/markdown" => Some(Self::PlainText),
+            "text/csv" => Some(Self::Csv),
+            "application/json" => Some(Self::Json),
+            "application/pdf" => Some(Self::Pdf),
+            _ => None,
+        }
+    }
+    fn canonical(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::PlainText => ("attachment.txt", "text/plain", "txt"),
+            Self::Csv => ("attachment.csv", "text/csv", "csv"),
+            Self::Json => ("attachment.json", "application/json", "json"),
+            Self::Pdf => ("attachment.pdf", "application/pdf", "pdf"),
+        }
+    }
+    fn valid_bytes(self, data: &[u8]) -> bool {
+        let pdf = infer::get(data).is_some_and(|kind| kind.mime_type() == "application/pdf");
+        if self == Self::Pdf {
+            return pdf;
+        }
+        !pdf && std::str::from_utf8(data).is_ok_and(|text| {
+            !text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        })
+    }
+}
+
+/// Only our own validated canonical name and MIME determine persistent storage.
+#[cfg(feature = "channel-telegram-account")]
+pub(crate) fn document_storage_extension(attachment: &MediaAttachment) -> Option<&'static str> {
+    let (name, mime, ext) =
+        DocumentFormat::from_mime(attachment.mime_type.as_deref()?)?.canonical();
+    (attachment.file_name == name && attachment.mime_type.as_deref() == Some(mime)).then_some(ext)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredMediaFormat {
+    Photo,
+    Document(DocumentFormat),
+    VoiceNote,
+    AudioFile,
+}
+
 /// Only scalar TDLib metadata crosses the native projection boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeferredMediaDescriptor {
-    kind: DeferredMediaKind,
+    format: DeferredMediaFormat,
     file_id: i32,
     limit: u64,
     duration_secs: Option<u64>,
@@ -195,14 +249,18 @@ impl DeferredMediaDescriptor {
             (1..=2048).contains(&width) && (1..=2048).contains(&height),
             "account photo metadata denied"
         );
-        Self::bounded(DeferredMediaKind::Photo, file_id, size, expected, None)
+        Self::bounded(DeferredMediaFormat::Photo, file_id, size, expected, None)
     }
     pub fn document(file_id: i32, size: i64, expected: i64, mime: &str) -> Result<Self> {
-        ensure!(
-            matches!(mime, "text/plain" | "text/markdown"),
-            "account document type denied"
-        );
-        Self::bounded(DeferredMediaKind::Document, file_id, size, expected, None)
+        let format = DocumentFormat::from_mime(mime)
+            .ok_or_else(|| anyhow::anyhow!("account document type denied"))?;
+        Self::bounded(
+            DeferredMediaFormat::Document(format),
+            file_id,
+            size,
+            expected,
+            None,
+        )
     }
     pub fn voice_note(
         file_id: i32,
@@ -216,7 +274,7 @@ impl DeferredMediaDescriptor {
             "account voice note metadata denied"
         );
         Self::bounded(
-            DeferredMediaKind::VoiceNote,
+            DeferredMediaFormat::VoiceNote,
             file_id,
             size,
             expected,
@@ -235,7 +293,7 @@ impl DeferredMediaDescriptor {
             "account audio file metadata denied"
         );
         Self::bounded(
-            DeferredMediaKind::AudioFile,
+            DeferredMediaFormat::AudioFile,
             file_id,
             size,
             expected,
@@ -243,7 +301,7 @@ impl DeferredMediaDescriptor {
         )
     }
     fn bounded(
-        kind: DeferredMediaKind,
+        format: DeferredMediaFormat,
         file_id: i32,
         size: i64,
         expected: i64,
@@ -260,14 +318,19 @@ impl DeferredMediaDescriptor {
             "account media size denied"
         );
         Ok(Self {
-            kind,
+            format,
             file_id,
             limit,
             duration_secs,
         })
     }
     pub fn kind(self) -> DeferredMediaKind {
-        self.kind
+        match self.format {
+            DeferredMediaFormat::Photo => DeferredMediaKind::Photo,
+            DeferredMediaFormat::Document(_) => DeferredMediaKind::Document,
+            DeferredMediaFormat::VoiceNote => DeferredMediaKind::VoiceNote,
+            DeferredMediaFormat::AudioFile => DeferredMediaKind::AudioFile,
+        }
     }
     pub fn file_id(self) -> i32 {
         self.file_id
@@ -280,8 +343,8 @@ impl DeferredMediaDescriptor {
             !data.is_empty() && data.len() as u64 <= self.limit,
             "account media bytes denied"
         );
-        let (name, mime) = match self.kind {
-            DeferredMediaKind::Photo => {
+        let (name, mime) = match self.format {
+            DeferredMediaFormat::Photo => {
                 ensure!(
                     zeroclaw_api::media::image_mime_from_magic(&data) == Some("image/jpeg")
                         && crate::util::jpeg_dimensions(&data)
@@ -290,23 +353,19 @@ impl DeferredMediaDescriptor {
                 );
                 ("photo.jpg", "image/jpeg")
             }
-            DeferredMediaKind::Document => {
-                ensure!(
-                    std::str::from_utf8(&data).is_ok_and(|text| !text
-                        .chars()
-                        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))),
-                    "account document data denied"
-                );
-                ("attachment.txt", "text/plain")
+            DeferredMediaFormat::Document(format) => {
+                ensure!(format.valid_bytes(&data), "account document data denied");
+                let (name, mime, _) = format.canonical();
+                (name, mime)
             }
-            DeferredMediaKind::VoiceNote => {
+            DeferredMediaFormat::VoiceNote => {
                 ensure!(
                     infer::get(&data).is_some_and(|kind| kind.mime_type() == "audio/opus"),
                     "account voice note data denied"
                 );
                 ("voice.ogg", "audio/ogg")
             }
-            DeferredMediaKind::AudioFile => {
+            DeferredMediaFormat::AudioFile => {
                 ensure!(
                     infer::get(&data).is_some_and(|kind| kind.mime_type() == "audio/mpeg"),
                     "account audio file data denied"
@@ -7468,8 +7527,16 @@ mod tests {
             assert!(doc.attachment(data).is_err());
         }
         for (mime, name, bytes) in [
-            ("text/csv", "attachment.csv", b"name,value\nexample,42".as_slice()),
-            ("application/json", "attachment.json", br#"{"value":42}"#.as_slice()),
+            (
+                "text/csv",
+                "attachment.csv",
+                b"name,value\nexample,42".as_slice(),
+            ),
+            (
+                "application/json",
+                "attachment.json",
+                br#"{"value":42}"#.as_slice(),
+            ),
             (
                 "application/pdf",
                 "attachment.pdf",
@@ -7488,7 +7555,9 @@ mod tests {
         assert!(pdf.attachment(b"not a PDF".to_vec()).is_err());
         assert!(pdf.attachment(vec![0; 129]).is_err());
         assert!(doc.attachment(b"%PDF-1.7\n".to_vec()).is_err());
-        assert!(DeferredMediaDescriptor::document(7, 128, 128, "application/octet-stream").is_err());
+        assert!(
+            DeferredMediaDescriptor::document(7, 128, 128, "application/octet-stream").is_err()
+        );
         assert!(DeferredMediaDescriptor::document(7, 128, 3_000_000, "text/plain").is_err());
     }
 
