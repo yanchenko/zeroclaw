@@ -258,7 +258,13 @@ impl<S: ReceiptStore> OwnerGate<S> {
             return Err(Denied::Closed);
         }
         if !self.identities_ready {
-            return Err(Denied::NotReady);
+            // Identity invalidation has already retired both permissions.
+            // Explicit denial must be safe even before reverification.
+            return if !chat && !voice {
+                Ok(())
+            } else {
+                Err(Denied::NotReady)
+            };
         }
         if (chat, voice) == (self.chat_consent, self.voice_consent) {
             return Ok(());
@@ -267,6 +273,23 @@ impl<S: ReceiptStore> OwnerGate<S> {
         self.advance_revision()?;
         self.chat_consent = chat;
         self.voice_consent = voice;
+        Ok(())
+    }
+
+    /// Voice decisions use the actor's separate presentation/observation
+    /// revision and exact call slots. Do not rotate the Chat authority or
+    /// retire ordinary receives merely because the Voice flag changed.
+    pub(crate) fn set_voice_consent(&mut self, voice: bool) -> Result<(), Denied> {
+        if self.terminal {
+            return Err(Denied::Closed);
+        }
+        if !self.identities_ready {
+            return if voice { Err(Denied::NotReady) } else { Ok(()) };
+        }
+        if voice != self.voice_consent {
+            self.close_active();
+            self.voice_consent = voice;
+        }
         Ok(())
     }
 

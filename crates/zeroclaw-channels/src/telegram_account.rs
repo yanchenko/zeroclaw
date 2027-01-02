@@ -583,6 +583,7 @@ impl NativeConsentTicket {
 /// exact current local Voice grant. Never restamp a buffered invitation.
 pub struct NativeCallObservation {
     authority: Authority,
+    decision_revision: u64,
     deadline: Instant,
 }
 /// One locally presented incoming-call offer. No key or signaling body.
@@ -1756,6 +1757,9 @@ struct State {
     // Explicit local denial invalidates presented tickets even if Chat is
     // already disabled and the generic gate's consent revision is unchanged.
     native_consent_revision: u64,
+    // The last Chat/proactive decision; Voice-only changes must not
+    // invalidate an already queued ordinary proactive send.
+    chat_consent_revision: u64,
     pending_native_call: Option<CallOffer>,
     approved_native_call: Option<NativeCallLease>,
     pending_native_outgoing: Option<OutgoingOffer>,
@@ -1842,7 +1846,7 @@ impl State {
     fn proactive_current(&self, captured: Authority, revision: u64) -> bool {
         self.native_registered
             && self.route.is_some()
-            && self.native_consent_revision == revision
+            && self.chat_consent_revision == revision
             && self.gate.check_chat(captured).is_ok()
             && self.selective_grant.as_ref().is_some_and(|grant| {
                 grant.proactive_text && grant.authority == captured && !grant.stop.is_cancelled()
@@ -1851,7 +1855,7 @@ impl State {
 
     fn publish_proactive_readiness(&self) {
         let ready = self.selective_grant.as_ref().is_some_and(|grant| {
-            self.proactive_current(grant.authority, self.native_consent_revision)
+            self.proactive_current(grant.authority, self.chat_consent_revision)
         });
         self.proactive_ready.send_replace(ready);
     }
@@ -2001,6 +2005,7 @@ impl State {
         self.gate
             .set_consent(chat, voice)
             .map_err(|_| anyhow::Error::msg("account consent denied"))?;
+        self.chat_consent_revision = self.native_consent_revision;
         if chat {
             let authority = self
                 .gate
@@ -2021,6 +2026,14 @@ impl State {
         }
         self.publish_proactive_readiness();
         Ok(())
+    }
+    fn apply_voice_consent(&mut self, voice: bool) -> Result<()> {
+        self.selective_now()?;
+        self.clear_voice_transcript();
+        self.clear_voice_captures();
+        self.gate
+            .set_voice_consent(voice)
+            .map_err(|_| anyhow::Error::msg("account consent denied"))
     }
     fn media_current(&self, key: &MediaKey, epoch: NativeIdentityEpoch, stage: MediaStage) -> bool {
         !key.expired()
@@ -2112,21 +2125,25 @@ impl State {
         self.trusted_peers = Arc::new(HashMap::new());
     }
 
-    fn clear_captures(&mut self) {
-        self.proactive_ready.send_replace(false);
+    fn clear_voice_captures(&mut self) {
         self.pending_native_outgoing = None;
         if let Some(lease) = self.approved_native_outgoing.take() {
             self.gate.stop_call(lease.lease.token());
         }
+        self.pending_native_call = None;
+        if let Some(lease) = self.approved_native_call.take() {
+            self.gate.stop_call(lease.lease.token());
+        }
+    }
+
+    fn clear_captures(&mut self) {
+        self.clear_voice_captures();
+        self.proactive_ready.send_replace(false);
         if let Some(grant) = &self.selective_grant {
             grant.stop.cancel();
         }
         self.pending.clear();
         self.active.clear();
-        self.pending_native_call = None;
-        if let Some(lease) = self.approved_native_call.take() {
-            self.gate.stop_call(lease.lease.token());
-        }
         self.typing_intent = None;
         self.typing_claimed = None;
     }
@@ -2300,6 +2317,7 @@ impl Worker {
                         typing_intent: None,
                         typing_claimed: None,
                         native_consent_revision: 0,
+                        chat_consent_revision: 0,
                         pending_native_call: None,
                         approved_native_call: None,
                         pending_native_outgoing: None,
@@ -2542,7 +2560,7 @@ impl TelegramAccountChannel {
                     .gate
                     .capture()
                     .map_err(|_| anyhow::Error::msg("account identity unverified"))?;
-                let revision = s.native_consent_revision;
+                let revision = s.chat_consent_revision;
                 ensure!(
                     s.proactive_current(captured, revision)
                         && agent.as_ref().is_none_or(|agent| s
@@ -3656,6 +3674,7 @@ impl TelegramAccountChannel {
                 })?;
                 Ok(NativeCallObservation {
                     authority,
+                    decision_revision: s.native_consent_revision,
                     deadline,
                 })
             })
@@ -3700,6 +3719,7 @@ impl TelegramAccountChannel {
                 s.expire(Instant::now());
                 ensure!(
                     Instant::now() < observed.deadline
+                        && observed.decision_revision == s.native_consent_revision
                         && peer == s.enrollment.owner_id
                         && call_id > 0
                         && unique_id != 0,
@@ -4228,13 +4248,9 @@ impl TelegramAccountChannel {
                     ));
                 };
                 s.native_consent_revision = next;
-                let (chat, current_voice) = s.gate.consent_flags();
+                let (_, current_voice) = s.gate.consent_flags();
                 if voice {
-                    let proactive = s
-                        .selective_grant
-                        .as_ref()
-                        .is_some_and(|grant| grant.proactive_text);
-                    s.apply_consent(chat, true, proactive)
+                    s.apply_voice_consent(true)
                 } else {
                     s.apply_consent(true, current_voice, proactive_text)
                 }
@@ -4261,13 +4277,9 @@ impl TelegramAccountChannel {
                     s.native_consent_revision.checked_add(1).ok_or_else(|| {
                         anyhow::Error::msg("account native consent revision exhausted")
                     })?;
-                let (chat, current_voice) = s.gate.consent_flags();
+                let (_, current_voice) = s.gate.consent_flags();
                 if voice {
-                    let proactive = s
-                        .selective_grant
-                        .as_ref()
-                        .is_some_and(|grant| grant.proactive_text);
-                    s.apply_consent(chat, false, proactive)
+                    s.apply_voice_consent(false)
                 } else {
                     s.apply_consent(false, current_voice, false)
                 }
@@ -6505,7 +6517,7 @@ impl Channel for TelegramAccountChannel {
                         && projection_matches(&active.original, &msg)
                         && active.original.platform_sender_id == msg.platform_sender_id
                         && s.route.as_ref().is_some_and(|(owner, _)| owner == &agent)
-                        && s.proactive_current(active.captured, s.native_consent_revision),
+                        && s.proactive_current(active.captured, s.chat_consent_revision),
                     "account gate authority denied"
                 );
                 let active = s
@@ -8558,8 +8570,8 @@ mod tests {
         use ConversationCapabilityReadiness as R;
         let dir = private_test_dir();
         let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
-        // Grant Voice before capturing the ordinary receipt: changing a
-        // grant revision correctly invalidates all previously captured work.
+        // Establish Voice alongside the ordinary Chat receipt before
+        // exercising the unrelated dispatcher timeout.
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
         let cutoff = unix_now().unwrap();
@@ -8885,7 +8897,7 @@ mod tests {
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
         let worker = channel.clone();
         assert!(
-            std::thread::spawn(move || worker.begin_selective_receive_for(epoch))
+            std::thread::spawn(move || worker.begin_selective_receive_for(epoch).map(|_| ()))
                 .join()
                 .unwrap()
                 .is_err()
