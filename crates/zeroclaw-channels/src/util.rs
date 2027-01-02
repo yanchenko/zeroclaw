@@ -2043,6 +2043,7 @@ mod tests {
             include_str!("telegram/text.rs"),
             include_str!("telegram/media_group.rs"),
             include_str!("telegram/draft_reasoning.rs"),
+            include_str!("telegram_text.rs"),
             include_str!("discord/mod.rs"),
             include_str!("discord/approval.rs"),
             include_str!("slack.rs"),

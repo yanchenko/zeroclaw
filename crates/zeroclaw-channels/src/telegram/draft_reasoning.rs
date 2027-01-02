@@ -3,6 +3,7 @@
 use super::{
     BodyWithoutToken, LOG_TARGET, SendWithoutUrl, TELEGRAM_MAX_MESSAGE_LENGTH, TelegramChannel,
 };
+use crate::telegram_text::escape_html;
 use zeroclaw_api::channel::Channel;
 use zeroclaw_config::schema::StreamMode;
 
@@ -48,11 +49,11 @@ impl TelegramChannel {
     pub(super) fn reasoning_draft_html(reasoning: &str, answer: &str) -> String {
         const OPEN: &str = "<blockquote expandable>";
         const CLOSE: &str = "</blockquote>";
-        let reasoning = Self::escape_html(&crate::util::truncate_with_ellipsis(
+        let reasoning = escape_html(&crate::util::truncate_with_ellipsis(
             reasoning.trim_end(),
             TELEGRAM_REASONING_DRAFT_MAX_CHARS,
         ));
-        let answer = Self::escape_html(answer);
+        let answer = escape_html(answer);
         format!("{OPEN}{reasoning}{CLOSE}\n\n{answer}")
     }
 
@@ -74,13 +75,9 @@ impl TelegramChannel {
             StreamReasoningMode::Full => Self::reasoning_draft_html(reasoning, answer),
             StreamReasoningMode::Status => {
                 let line = Self::reasoning_status_line(reasoning);
-                format!(
-                    "{}\n\n{}",
-                    Self::escape_html(&line),
-                    Self::escape_html(answer)
-                )
+                format!("{}\n\n{}", escape_html(&line), escape_html(answer))
             }
-            StreamReasoningMode::Off => Self::escape_html(answer),
+            StreamReasoningMode::Off => escape_html(answer),
         }
     }
 

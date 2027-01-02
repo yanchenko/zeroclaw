@@ -197,6 +197,7 @@
           - "src/channels/telegram.rs"
           - "crates/zeroclaw-channels/src/telegram.rs"
           - "crates/zeroclaw-channels/src/telegram/**"
+          - "crates/zeroclaw-channels/src/telegram_text.rs"
 
 "channel:twitter":
   - changed-files:
