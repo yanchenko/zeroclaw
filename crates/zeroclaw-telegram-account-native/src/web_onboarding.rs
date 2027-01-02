@@ -6754,6 +6754,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_bound_status_ignores_old_unassigned_enrollment_after_restart() {
+        let (_dir, cfg) = fixture();
+        let (draft, _tx) = draft(&cfg);
+        let record = draft.record.unwrap();
+        let current = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &record.scope.state_directory,
+            "private",
+        )
+        .unwrap();
+        current.write(&record).unwrap();
+        let mut config = committed_config(&cfg, &record.scope);
+        config
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .enabled = false;
+        let mut old = current.read().unwrap();
+        old.scope.alias = "old".into();
+        old.scope.account_generation = 2;
+        old.scope.self_id = 12;
+        old.scope.state_directory =
+            private_dir(&config_dir(&cfg).unwrap().join("old-enrollment"), true).unwrap();
+        private_dir(&old.scope.state_directory.join("tdlib"), true).unwrap();
+        let old_vault =
+            Vault::open(config_dir(&cfg).unwrap(), &old.scope.state_directory, "old").unwrap();
+        old_vault.write(&old).unwrap();
+        let mut old_profile = config.channels.telegram_account["private"].clone();
+        old_profile.account_generation = old.scope.account_generation;
+        old_profile.self_id = old.scope.self_id;
+        old_profile.state_directory = old.scope.state_directory.to_string_lossy().into_owned();
+        config
+            .channels
+            .telegram_account
+            .insert("old".into(), old_profile);
+        config.force_save().await.unwrap();
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let controller = WebAccountController::default();
+        let status = controller.status(&live.handle(), "shared-operator").await;
+        assert_eq!(status.phase, "bound_disabled");
+        assert_eq!(status.alias.as_deref(), Some("private"));
+        assert!(!status.chat_allowed);
+        let other = controller.status(&live.handle(), "other-operator").await;
+        assert!(other.candidate.is_none());
+    }
+
+    #[tokio::test]
     async fn verified_owner_stays_disabled_through_publication_until_explicit_enable() {
         let (_dir, cfg) = fixture();
         let (mut draft, _tx) = draft(&cfg);
