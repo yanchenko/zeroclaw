@@ -1421,6 +1421,18 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         anyhow::bail!("deferred media unsupported")
     }
 
+    /// Materialize all files from one exact bound photo receipt. A channel
+    /// without grouped media uses its existing single-file operation.
+    async fn materialize_inbound_media_batch(
+        &self,
+        message: &ChannelMessage,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<(Vec<MediaAttachment>, tokio_util::sync::CancellationToken)> {
+        self.materialize_inbound_media(message, cancel)
+            .await
+            .map(|(attachment, lifetime)| (vec![attachment], lifetime))
+    }
+
     /// Send a message through this channel
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()>;
 

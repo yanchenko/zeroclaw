@@ -1,7 +1,8 @@
 //! Metadata-before-body projection for ordinary private text and sticker semantics.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tdlib_native::{
     Int53, Int64,
     native::{ClientId, ProjectedUpdate},
@@ -10,8 +11,9 @@ use tdlib_native::{
 use zeroclaw_channels::telegram_account::AccountEnrollment;
 use zeroclaw_channels::telegram_account::{
     AccountGroupAnchor, AccountGroupTarget, AccountGroupTopic, ChatId, DeferredMediaDescriptor,
-    DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveMediaReceipt,
-    SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+    DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_PHOTO_ALBUM_BYTES,
+    MAX_ACCOUNT_TEXT_BYTES, PhotoAlbumMember, SelectiveMediaReceipt, SelectiveReceiveWindow,
+    SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
 };
 use zeroclaw_channels::telegram_checklist::{
     ChecklistTask, bounded_task_count, describe as describe_checklist,
@@ -289,9 +291,10 @@ struct MessageHeader {
     sender_id: u64,
     message_id: u64,
     sent_at_secs: u64,
+    album_id: Option<i64>,
     kind: TextKind,
 }
-fn validate_common_message(m: &MessageMeta) -> Result<()> {
+fn validate_common_message(m: &MessageMeta, allow_photo_album: bool) -> Result<()> {
     ensure!(m.id.get() > 0, "account message predicate message_id");
     ensure!(m.date > 0, "account message predicate date");
     ensure!(m.edit_date == 0, "account message predicate edit_date");
@@ -334,7 +337,7 @@ fn validate_common_message(m: &MessageMeta) -> Result<()> {
         "account message predicate paid_message_star_count"
     );
     ensure!(
-        m.media_album_id.0 == 0,
+        m.media_album_id.0 == 0 || (allow_photo_album && m.content.kind == "messagePhoto"),
         "account message predicate media_album_id"
     );
     ensure!(
@@ -441,7 +444,7 @@ impl Envelope {
                 && m.sender_id.user_id == super::id(peer.1)?,
             "account wrong peer or update"
         );
-        validate_common_message(&m)?;
+        validate_common_message(&m, !allow_live_attachments)?;
         ensure!(m.reply_to.is_none(), "account message predicate reply_to");
         ensure!(m.topic_id.is_none(), "account message predicate topic_id");
         let kind =
@@ -618,6 +621,7 @@ impl Envelope {
             sender_id: peer.1,
             message_id: u64::try_from(m.id.get())?,
             sent_at_secs: u64::try_from(m.date)?,
+            album_id: (m.media_album_id.0 != 0).then_some(m.media_album_id.0),
             kind,
         };
         header.check_fresh(now_secs)?;
@@ -639,7 +643,7 @@ impl GroupHeader {
         self_id: u64,
         now_secs: u64,
     ) -> Result<Self> {
-        validate_common_message(&message)?;
+        validate_common_message(&message, false)?;
         ensure!(
             message.kind == "message"
                 && message.sender_id.kind == "messageSenderUser"
@@ -1168,6 +1172,130 @@ impl AudioContent {
 pub(super) enum ProjectedInbound {
     Text(SelectiveTextReceipt, TextUpdate),
     Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
+    AlbumPhoto(PhotoAlbumMember),
+}
+
+const PHOTO_ALBUM_QUIET: Duration = Duration::from_millis(700);
+const PHOTO_ALBUM_LIMIT: Duration = Duration::from_millis(1500);
+const MAX_PENDING_ALBUMS: usize = 4;
+const MAX_PENDING_ALBUM_MEMBERS: usize = 10;
+
+struct PendingPhotoAlbum {
+    members: Option<Vec<PhotoAlbumMember>>,
+    first: Instant,
+    last: Instant,
+}
+
+/// Only projection receipts and bounded captions enter this native-owner-local
+/// collector. It never retains raw TDLib updates or opens any media file.
+#[derive(Default)]
+pub(super) struct PhotoAlbumCollector {
+    pending: BTreeMap<i64, PendingPhotoAlbum>,
+}
+impl PhotoAlbumCollector {
+    pub(super) fn push(&mut self, member: PhotoAlbumMember, now: Instant) -> Result<()> {
+        self.pending.retain(|_, album| {
+            let expired = now.saturating_duration_since(album.first) >= PHOTO_ALBUM_LIMIT;
+            // An eligible due album belongs to take_ready, not insertion cleanup.
+            // Dropping it here would lose the observed members when a receive
+            // crosses the hard deadline before the native owner's next flush.
+            match &album.members {
+                Some(members) => {
+                    (!expired || members.len() >= 2)
+                        && members.iter().all(PhotoAlbumMember::is_current)
+                }
+                None => !expired,
+            }
+        });
+        ensure!(member.is_current(), "account photo album member expired");
+        let album_id = member.album_id();
+        let total_bytes: u64 = self
+            .pending
+            .values()
+            .filter_map(|album| album.members.as_ref())
+            .flatten()
+            .map(PhotoAlbumMember::download_limit)
+            .sum();
+        if !self.pending.contains_key(&album_id) {
+            ensure!(
+                self.pending.len() < MAX_PENDING_ALBUMS,
+                "account photo album collector full"
+            );
+            self.pending.insert(
+                album_id,
+                PendingPhotoAlbum {
+                    members: Some(Vec::new()),
+                    first: now,
+                    last: now,
+                },
+            );
+        }
+        let album = self
+            .pending
+            .get_mut(&album_id)
+            .ok_or_else(|| anyhow::Error::msg("account photo album absent"))?;
+        let Some(members) = album.members.as_mut() else {
+            anyhow::bail!("account photo album retired")
+        };
+        ensure!(
+            now.saturating_duration_since(album.first) < PHOTO_ALBUM_LIMIT,
+            "account photo album settlement due"
+        );
+        if members
+            .iter()
+            .any(|old| old.message_id() == member.message_id())
+        {
+            return Ok(());
+        }
+        if members.first().is_some_and(|old| !old.same_scope(&member))
+            || members.len() >= MAX_PENDING_ALBUM_MEMBERS
+            || total_bytes + member.download_limit() > MAX_ACCOUNT_PHOTO_ALBUM_BYTES
+        {
+            album.members = None;
+            anyhow::bail!("account photo album scope or capacity denied");
+        }
+        members.push(member);
+        album.last = now;
+        Ok(())
+    }
+
+    pub(super) fn take_ready(&mut self, now: Instant) -> Vec<Vec<PhotoAlbumMember>> {
+        let mut ready = Vec::new();
+        self.pending.retain(|_, album| {
+            let Some(members) = album.members.as_mut() else {
+                return now.saturating_duration_since(album.first) < PHOTO_ALBUM_LIMIT;
+            };
+            if !members.iter().all(PhotoAlbumMember::is_current) {
+                return false;
+            }
+            let settled = now.saturating_duration_since(album.last) >= PHOTO_ALBUM_QUIET;
+            let expired = now.saturating_duration_since(album.first) >= PHOTO_ALBUM_LIMIT;
+            if members.len() >= 2
+                && (settled || expired || members.len() == MAX_PENDING_ALBUM_MEMBERS)
+            {
+                members.sort_unstable_by_key(PhotoAlbumMember::message_id);
+                ready.push(std::mem::take(members));
+                return false;
+            }
+            !expired
+        });
+        ready
+    }
+
+    pub(super) fn retire_deleted(&mut self, ids: &[u64]) {
+        for album in self.pending.values_mut() {
+            if album.members.as_ref().is_some_and(|members| {
+                members
+                    .iter()
+                    .any(|member| ids.contains(&member.message_id()))
+            }) {
+                album.members = None;
+            }
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+    }
 }
 
 #[derive(Deserialize)]
@@ -1275,6 +1403,23 @@ fn capture_actor_message<S: ProjectionSource>(
         "account trusted private peer content denied"
     );
     if let TextKind::Media(kind) = header.kind {
+        if let Some(album_id) = header.album_id {
+            ensure!(
+                kind == DeferredMediaKind::Photo,
+                "account photo album required"
+            );
+            let receipt = channel.capture_selective_photo_album(
+                window,
+                header.message_id,
+                header.sent_at_secs,
+                album_id,
+            )?;
+            receipt.check_projection_deadline()?;
+            let (descriptor, caption) = source.media(kind)?;
+            return Ok(ProjectedInbound::AlbumPhoto(PhotoAlbumMember::new(
+                receipt, descriptor, caption,
+            )?));
+        }
         let receipt = channel.capture_selective_media(
             window,
             header.message_id,
@@ -1374,7 +1519,9 @@ fn capture_actor_text<S: ProjectionSource>(
 ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
     match capture_actor_message(source, channel, window, now_secs)? {
         ProjectedInbound::Text(receipt, text) => Ok((receipt, text)),
-        ProjectedInbound::Media(..) => anyhow::bail!("media is not text"),
+        ProjectedInbound::Media(..) | ProjectedInbound::AlbumPhoto(..) => {
+            anyhow::bail!("media is not text")
+        }
     }
 }
 impl ProjectionSource for ProjectedUpdate<'_> {
@@ -1614,6 +1761,124 @@ mod tests {
                 .await
                 .is_err()
         );
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn photo_album_projection_keeps_original_members_and_never_projects_guest_body() {
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let mut collector = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut collector = PhotoAlbumCollector::default();
+            for (id, caption) in [(8, "second"), (7, "first")] {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = id.into();
+                raw["message"]["media_album_id"] = "-42".into();
+                raw["message"]["content"] = serde_json::json!({
+                    "@type":"messagePhoto", "photo":{"@type":"photo","has_stickers":false,
+                    "sizes":[{"@type":"photoSize","width":1,"height":1,
+                    "photo":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/ignored"}}}]},
+                    "video":null,"caption":{"@type":"formattedText","text":caption,"entities":[]},
+                    "has_spoiler":false,"is_secret":false
+                });
+                let mut guest = raw.clone();
+                guest["message"]["chat_id"] = 43.into();
+                let wire = guest.to_string();
+                let source = RawFixture {wire: &wire, body_calls: Cell::new(0)};
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+                assert_eq!(source.body_calls.get(), 0);
+                let wire = raw.to_string();
+                let source = RawFixture {wire: &wire, body_calls: Cell::new(0)};
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let ProjectedInbound::AlbumPhoto(member) =
+                    capture_actor_message(&source, &channel, window, now()).unwrap()
+                else { panic!("expected album member") };
+                collector.push(member, start).unwrap();
+            }
+            assert!(collector.take_ready(start).is_empty());
+            collector
+        }).join().unwrap();
+        let groups = collector.take_ready(Instant::now() + Duration::from_secs(1));
+        assert_eq!(groups.len(), 1);
+        let members = &groups[0];
+        assert_eq!(
+            members.iter().map(|m| m.message_id()).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        actor.channel.revoke_native_chat_consent().await.unwrap();
+        assert!(
+            actor
+                .channel
+                .submit_selective_photo_album(groups.into_iter().next().unwrap())
+                .await
+                .is_err()
+        );
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn photo_album_due_at_hard_limit_survives_next_member_before_flush() {
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        std::thread::spawn(move || {
+            for next_album_id in [-42, -43] {
+                let start = Instant::now();
+                let mut collector = PhotoAlbumCollector::default();
+                let member = |album_id, message_id| {
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    let receipt = channel
+                        .capture_selective_photo_album(window, message_id, now(), album_id)
+                        .unwrap();
+                    PhotoAlbumMember::new(
+                        receipt,
+                        DeferredMediaDescriptor::photo(9, 128, 128, 1, 1).unwrap(),
+                        String::new(),
+                    )
+                    .unwrap()
+                };
+                // Incoming members are frequent enough to keep resetting the
+                // quiet timer, so the absolute limit (not quiet time) settles A.
+                for (id, elapsed) in [(7, 0), (8, 650), (9, 1300)] {
+                    let observed = start + Duration::from_millis(elapsed);
+                    collector.push(member(-42, id), observed).unwrap();
+                    assert!(collector.take_ready(observed).is_empty());
+                }
+                // NativeOwner receives a new event before its post-event flush.
+                let observed = start + Duration::from_millis(1501);
+                let insertion = collector.push(member(next_album_id, 10), observed);
+                assert_eq!(insertion.is_ok(), next_album_id != -42);
+                let ready = collector.take_ready(observed);
+                assert_eq!(ready.len(), 1);
+                assert_eq!(
+                    ready[0]
+                        .iter()
+                        .map(PhotoAlbumMember::message_id)
+                        .collect::<Vec<_>>(),
+                    [7, 8, 9]
+                );
+                assert!(collector.take_ready(observed).is_empty());
+                if next_album_id == -43 {
+                    collector
+                        .push(member(-43, 11), observed + Duration::from_millis(50))
+                        .unwrap();
+                    let next = collector.take_ready(observed + Duration::from_millis(800));
+                    assert_eq!(next.len(), 1);
+                    assert_eq!(
+                        next[0]
+                            .iter()
+                            .map(PhotoAlbumMember::message_id)
+                            .collect::<Vec<_>>(),
+                        [10, 11]
+                    );
+                }
+            }
+        })
+        .join()
+        .unwrap();
         actor.channel.close().await.unwrap();
     }
 

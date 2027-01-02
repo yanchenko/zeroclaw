@@ -55,6 +55,14 @@ pub(crate) struct ReceiptKey {
     message_id: u64,
 }
 
+/// Albums use their own signed ID namespace, disjoint from native message IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AlbumReceiptKey {
+    account_generation: u64,
+    chat_id: ChatId,
+    album_id: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Denied {
     InvalidEnrollment,
@@ -76,10 +84,17 @@ pub(crate) enum Denied {
 pub(crate) trait ReceiptStore {
     type Error;
     fn insert_if_absent(&mut self, key: ReceiptKey) -> Result<bool, Self::Error>;
+    /// Claim an album and every observed member in one transaction or none.
+    fn insert_album_if_absent(
+        &mut self,
+        album: AlbumReceiptKey,
+        members: &[ReceiptKey],
+    ) -> Result<bool, Self::Error>;
 }
 
 /// Metadata verified by the pinned native-schema consumer before body extraction.
 /// The gate itself does not parse untrusted transport data.
+#[derive(Clone, Copy)]
 pub(crate) struct MessageMeta {
     pub chat_id: ChatId,
     pub sender_id: u64,
@@ -444,6 +459,43 @@ impl<S: ReceiptStore> OwnerGate<S> {
         self.admit_checked_text(captured, key, text)
     }
 
+    pub(crate) fn admit_photo_album(
+        &mut self,
+        captured: Authority,
+        album_id: i64,
+        members: &[MessageMeta],
+        now_secs: u64,
+        text: String,
+    ) -> Result<AdmittedText, Denied> {
+        if album_id == 0
+            || !(2..=10).contains(&members.len())
+            || text.trim().is_empty()
+            || text.len() > MAX_TEXT_BYTES
+        {
+            return Err(Denied::InvalidMessage);
+        }
+        let keys = members
+            .iter()
+            .map(|meta| self.check_text_meta(captured, meta, now_secs))
+            .collect::<Result<Vec<_>, _>>()?;
+        let album = AlbumReceiptKey {
+            account_generation: self.enrollment.account_generation,
+            chat_id: keys[0].chat_id,
+            album_id,
+        };
+        match self.store.insert_album_if_absent(album, &keys) {
+            Ok(true) => Ok(AdmittedText {
+                authority: captured,
+                text,
+            }),
+            Ok(false) => Err(Denied::DuplicateOrPreviouslyAdmitted),
+            Err(_) => {
+                self.terminal_close();
+                Err(Denied::StoreUnknown)
+            }
+        }
+    }
+
     pub(crate) fn admit_trusted_text(
         &mut self,
         captured: Authority,
@@ -628,26 +680,63 @@ impl SqliteStore {
             "CREATE TABLE IF NOT EXISTS admitted (
             enrollment TEXT NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL,
             PRIMARY KEY (enrollment, chat, message)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS admitted_album (
+            enrollment TEXT NOT NULL, chat INTEGER NOT NULL, album INTEGER NOT NULL,
+            PRIMARY KEY (enrollment, chat, album)
         ) WITHOUT ROWID;",
         )?;
         Ok(Self(connection))
     }
 }
+fn insert_receipt(txn: &rusqlite::Transaction<'_>, key: ReceiptKey) -> rusqlite::Result<bool> {
+    let inserted = txn.execute(
+        "INSERT INTO admitted(enrollment, chat, message) VALUES (?1,?2,?3)
+        ON CONFLICT(enrollment, chat, message) DO NOTHING",
+        rusqlite::params![
+            key.account_generation.to_string(),
+            key.chat_id.0,
+            key.message_id as i64
+        ],
+    )?;
+    Ok(inserted == 1)
+}
 impl ReceiptStore for SqliteStore {
     type Error = rusqlite::Error;
     fn insert_if_absent(&mut self, key: ReceiptKey) -> Result<bool, Self::Error> {
         let txn = self.0.transaction()?;
-        let inserted = txn.execute(
-            "INSERT INTO admitted(enrollment, chat, message) VALUES (?1,?2,?3)
-            ON CONFLICT(enrollment, chat, message) DO NOTHING",
-            rusqlite::params![
-                key.account_generation.to_string(),
-                key.chat_id.0,
-                key.message_id as i64
-            ],
-        )?;
+        let inserted = insert_receipt(&txn, key)?;
         txn.commit()?;
-        Ok(inserted == 1)
+        Ok(inserted)
+    }
+    fn insert_album_if_absent(
+        &mut self,
+        album: AlbumReceiptKey,
+        members: &[ReceiptKey],
+    ) -> Result<bool, Self::Error> {
+        let txn = self.0.transaction()?;
+        if txn.execute(
+            "INSERT INTO admitted_album(enrollment, chat, album) VALUES (?1,?2,?3)
+            ON CONFLICT(enrollment, chat, album) DO NOTHING",
+            rusqlite::params![
+                album.account_generation.to_string(),
+                album.chat_id.0,
+                album.album_id
+            ],
+        )? == 0
+        {
+            txn.rollback()?;
+            return Ok(false);
+        }
+        for &member in members {
+            if !insert_receipt(&txn, member)? {
+                // A failed rollback is an unknown store outcome, not a denial.
+                txn.rollback()?;
+                return Ok(false);
+            }
+        }
+        txn.commit()?;
+        Ok(true)
     }
 }
 
@@ -663,6 +752,7 @@ mod tests {
     #[derive(Default)]
     struct FakeStore {
         rows: BTreeSet<ReceiptKey>,
+        albums: BTreeSet<AlbumReceiptKey>,
         fault: Option<StoreFault>,
         attempts: usize,
     }
@@ -677,6 +767,27 @@ mod tests {
                     Err(())
                 }
                 None => Ok(self.rows.insert(key)),
+            }
+        }
+        fn insert_album_if_absent(
+            &mut self,
+            album: AlbumReceiptKey,
+            members: &[ReceiptKey],
+        ) -> Result<bool, ()> {
+            self.attempts += 1;
+            if matches!(self.fault, Some(StoreFault::BeforeCommit)) {
+                return Err(());
+            }
+            let mut rows = self.rows.clone();
+            if self.albums.contains(&album) || members.iter().any(|&member| !rows.insert(member)) {
+                return Ok(false);
+            }
+            self.rows = rows;
+            self.albums.insert(album);
+            if matches!(self.fault, Some(StoreFault::AfterCommit)) {
+                Err(())
+            } else {
+                Ok(true)
             }
         }
     }
@@ -866,6 +977,53 @@ mod tests {
         for chat in [42, -42, -43] {
             assert!(!store.insert_if_absent(receipt(chat)).unwrap());
         }
+    }
+
+    #[test]
+    fn album_receipts_commit_all_members_or_none_and_reject_late_members_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("receipts.sqlite");
+        let chat_id = ChatId::new(42).unwrap();
+        let receipt = |message_id| ReceiptKey {
+            account_generation: 1,
+            chat_id,
+            message_id,
+        };
+        let album = |album_id| AlbumReceiptKey {
+            account_generation: 1,
+            chat_id,
+            album_id,
+        };
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert!(store.insert_if_absent(receipt(7)).unwrap());
+        // A conflicting member rolls the entire transaction back, including its album.
+        assert!(
+            !store
+                .insert_album_if_absent(album(-8), &[receipt(8), receipt(7)])
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_album_if_absent(album(-8), &[receipt(8), receipt(9)])
+                .unwrap()
+        );
+        drop(store);
+        let mut store = SqliteStore::open(&db).unwrap();
+        // Same album but entirely new message IDs must not start a second turn.
+        assert!(
+            !store
+                .insert_album_if_absent(album(-8), &[receipt(10), receipt(11)])
+                .unwrap()
+        );
+        assert!(!store.insert_if_absent(receipt(8)).unwrap());
+        assert!(!store.insert_if_absent(receipt(9)).unwrap());
+        // Late-member refusal may not spend a different album's keys.
+        assert!(
+            store
+                .insert_album_if_absent(album(-9), &[receipt(10), receipt(11)])
+                .unwrap()
+        );
+        assert!(store.insert_if_absent(receipt(12)).unwrap());
     }
 
     #[test]

@@ -45,7 +45,13 @@ admitted and runtime-bound, Chat consent is current, the current media
 pipeline describes images and its selected provider/model supports vision.
 The owner selects a bounded ordinary JPEG variant (at most 2 MiB and
 2048 pixels per side); spoiler, secret, animated, sticker-bearing,
-forwarded, album, and unsupported variants are rejected. The sole
+forwarded, and unsupported variants are rejected. A bounded ordinary owner
+photo album may combine 2–10 eligible observed photos (2 MiB total) into one
+turn, ordered by native message ID. No completion signal is guaranteed by
+TDLib; late members do not start a second turn and other media may be
+unavailable. The same receipt ledger atomically claims the album identity
+and every observed member; permanent deletion of a received member retires
+the whole pending or active album. Ordinary text remains independent. The sole
 native owner verifies correlated DownloadFile and ReadFilePart replies,
 without accepting a remote or native filesystem path. Revocation stops
 unclaimed work and prevents projecting or delivering late results; no

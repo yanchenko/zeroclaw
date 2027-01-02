@@ -3531,6 +3531,105 @@ async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_
 }
 
 #[tokio::test]
+async fn telegram_account_photo_album_dispatches_one_ordered_turn_and_two_native_downloads() {
+    use crate::telegram_account::PhotoAlbumMember;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let provider = Arc::new(HistoryCaptureModelProvider {
+        vision: true,
+        ..Default::default()
+    });
+    let mut ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    Arc::get_mut(&mut ctx).unwrap().media_pipeline = zeroclaw_config::schema::MediaPipelineConfig {
+        enabled: true,
+        describe_images: true,
+        ..Default::default()
+    };
+    let make_jpeg = |color| {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb(color)))
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        jpeg.into_inner()
+    };
+    let red = make_jpeg([255, 0, 0]);
+    let blue = make_jpeg([0, 0, 255]);
+    let first =
+        DeferredMediaDescriptor::photo(51, red.len() as i64, red.len() as i64, 1, 1).unwrap();
+    let second =
+        DeferredMediaDescriptor::photo(52, blue.len() as i64, blue.len() as i64, 1, 1).unwrap();
+    let channel = f.channel.clone();
+    let epoch = f.epoch;
+    let now = wall();
+    let members = std::thread::spawn(move || {
+        [(8, second, "second photo"), (7, first, "first photo")]
+            .into_iter()
+            .map(|(id, descriptor, caption)| {
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let receipt = channel
+                    .capture_selective_photo_album(window, id, now, -55)
+                    .unwrap();
+                PhotoAlbumMember::new(receipt, descriptor, caption.into()).unwrap()
+            })
+            .collect()
+    })
+    .join()
+    .unwrap();
+    f.channel
+        .submit_selective_photo_album(members)
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), f.incoming.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut offers = f.take_native_media_receiver().await.unwrap();
+    let expected = [STANDARD.encode(&red), STANDARD.encode(&blue)];
+    let native = async {
+        for (descriptor, bytes) in [(first, red), (second, blue)] {
+            let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
+            assert_eq!(claim.descriptor(), descriptor);
+            f.authorize_media_download(f.epoch, &claim).await.unwrap();
+            f.authorize_media_read(f.epoch, &claim).await.unwrap();
+            f.complete_native_media(f.epoch, claim, bytes)
+                .await
+                .unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(dispatch(ctx, vec![msg]), native);
+    })
+    .await
+    .unwrap();
+    assert!(offers.try_recv().is_err());
+    assert_eq!(f.sent_count(), 1);
+    {
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let content = &calls[0]
+            .iter()
+            .rev()
+            .find(|(role, _)| role == "user")
+            .unwrap()
+            .1;
+        assert!(content.find("first photo").unwrap() < content.find("second photo").unwrap());
+        assert!(content.find(&expected[0]).unwrap() < content.find(&expected[1]).unwrap());
+    }
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn telegram_account_photo_without_vision_does_not_download() {
     let dir = crate::telegram_account::private_test_dir();
     let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
