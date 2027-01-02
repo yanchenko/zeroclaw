@@ -6931,6 +6931,18 @@ mod tests {
             .confirmation_failed("shared-operator", "setup-fixture")
             .await;
         assert!(!vault.remembered(&vault.read().unwrap()));
+        let original = vault.read().unwrap();
+        let mut changed = vault.read().unwrap();
+        changed.database_key[0] ^= 1;
+        vault.write(&changed).unwrap();
+        assert!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert_eq!(vault.read().unwrap().database_key, changed.database_key);
+        vault.write(&original).unwrap();
         assert_eq!(
             controller
                 .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))
