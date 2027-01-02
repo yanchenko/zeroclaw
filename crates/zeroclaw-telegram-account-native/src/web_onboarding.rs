@@ -4287,10 +4287,7 @@ mod tests {
             .await
             .unwrap();
         assert!(preview.retain_voice && preview.available);
-        assert_eq!(
-            vault.remembered_voice(&vault.read().unwrap()).unwrap(),
-            old_voice
-        );
+        assert!(vault.remembered_voice(&vault.read().unwrap()).unwrap() == old_voice);
         let _ = controller.status(&live, "shared-operator").await;
         let guard = authority.begin_config_commit().await.unwrap();
         assert!(
@@ -4389,10 +4386,7 @@ mod tests {
             .await
             .unwrap();
         drop(guard);
-        assert_eq!(
-            vault.remembered_voice(&vault.read().unwrap()).unwrap(),
-            new_voice
-        );
+        assert!(vault.remembered_voice(&vault.read().unwrap()).unwrap() == new_voice);
         let preview = controller
             .preview_voice_provider_change(&live, "shared-operator", "private", None)
             .await
