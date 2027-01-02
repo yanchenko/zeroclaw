@@ -644,45 +644,55 @@ async fn save_voice_provider(
         Ok(value) => value,
         Err(denied) => return no_store(denied.into_response()),
     };
-    #[cfg(test)]
-    crate::api_config::test_pre_save_pause_gate::pause(&config.config_path).await;
-    let prepared = match controller
-        .begin_voice_provider_change(
-            &state.config,
-            &id,
-            &form.alias,
-            form.provider.as_ref(),
-            &form.confirmation,
-        )
-        .await
-    {
-        Ok(value) => value,
-        Err(_) => return no_store(StatusCode::CONFLICT),
-    };
-    if changed {
-        let _retained =
-            match crate::api_config::persist_and_swap(&state, authorization, config, guard).await {
+    // A paired request has already been admitted. Own native retirement,
+    // config publication and the final exact marker together; dropping an
+    // HTTP response must not cancel an in-flight native revocation.
+    let task =
+        zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
+            #[cfg(test)]
+            crate::api_config::test_pre_save_pause_gate::pause(&config.config_path).await;
+            let prepared = match controller
+                .begin_voice_provider_change(
+                    &state.config,
+                    &id,
+                    &form.alias,
+                    form.provider.as_ref(),
+                    &form.confirmation,
+                )
+                .await
+            {
                 Ok(value) => value,
-                Err(response) => return no_store(response),
+                Err(_) => return no_store(StatusCode::CONFLICT),
             };
-        if controller
-            .finish_voice_provider_change(&state.config, prepared)
-            .await
-            .is_err()
-        {
-            return no_store(StatusCode::CONFLICT);
-        }
-    } else {
-        if controller
-            .finish_voice_provider_change(&state.config, prepared)
-            .await
-            .is_err()
-        {
-            return no_store(StatusCode::CONFLICT);
-        }
-        drop(guard);
-    }
-    no_store(StatusCode::NO_CONTENT)
+            if changed {
+                let _retained =
+                    match crate::api_config::persist_and_swap(&state, authorization, config, guard)
+                        .await
+                    {
+                        Ok(value) => value,
+                        Err(response) => return no_store(response),
+                    };
+                if controller
+                    .finish_voice_provider_change(&state.config, prepared)
+                    .await
+                    .is_err()
+                {
+                    return no_store(StatusCode::CONFLICT);
+                }
+            } else {
+                if controller
+                    .finish_voice_provider_change(&state.config, prepared)
+                    .await
+                    .is_err()
+                {
+                    return no_store(StatusCode::CONFLICT);
+                }
+                drop(guard);
+            }
+            no_store(StatusCode::NO_CONTENT)
+        }));
+    task.await
+        .unwrap_or_else(|_| no_store(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 #[derive(Deserialize)]
