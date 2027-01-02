@@ -12424,9 +12424,9 @@ async fn process_channel_message_body(
         {
             return;
         }
-        let Ok((attachment, lifetime)) = receipt
+        let Ok((mut attachments, lifetime)) = receipt
             .channel
-            .materialize_inbound_media(&receipt.message, cancellation_token.clone())
+            .materialize_inbound_media_batch(&receipt.message, cancellation_token.clone())
             .await
         else {
             return;
@@ -12440,11 +12440,17 @@ async fn process_channel_message_body(
         }
         match kind {
             DeferredMediaKind::Photo => {
-                msg.attachments.push(attachment);
+                msg.attachments.append(&mut attachments);
                 let pipeline = media_pipeline::MediaPipeline::new(&ctx.media_pipeline, None, true);
                 msg.content = Box::pin(pipeline.process(&msg.content, &msg.attachments)).await;
             }
             DeferredMediaKind::Document => {
+                if attachments.len() != 1 {
+                    return;
+                }
+                let Some(attachment) = attachments.pop() else {
+                    return;
+                };
                 let Some(reference) = persist_channel_document(
                     ctx.as_ref(),
                     attachment,

@@ -46,6 +46,7 @@ pub const MAX_ACCOUNT_EVENT_AGE_SECS: u64 = MAX_EVENT_AGE_SECS;
 const TTL: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DEFERRED_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_ACCOUNT_PHOTO_ALBUM_BYTES: u64 = MAX_DEFERRED_MEDIA_BYTES;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 
 const MEDIA_SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -441,10 +442,13 @@ enum MediaStage {
     Read,
     Done,
 }
-struct ActiveMedia {
+struct ActiveMediaMember {
     message_id: u64,
     descriptor: DeferredMediaDescriptor,
     stage: MediaStage,
+}
+struct ActiveMedia {
+    members: Vec<ActiveMediaMember>,
     lifetime: CancellationToken,
 }
 impl Drop for ActiveMedia {
@@ -455,6 +459,7 @@ impl Drop for ActiveMedia {
 #[derive(Clone)]
 struct MediaKey {
     id: String,
+    member_id: u64,
     captured: Authority,
     descriptor: DeferredMediaDescriptor,
     deadline: Instant,
@@ -941,10 +946,58 @@ impl LiveProjection {
 }
 
 /// Move-only admission metadata; never a transferable native client handle.
-pub struct SelectiveMediaReceipt(SelectiveTextReceipt, DeferredMediaKind);
+pub struct SelectiveMediaReceipt(SelectiveTextReceipt, DeferredMediaKind, Option<i64>);
 impl SelectiveMediaReceipt {
     pub fn check_projection_deadline(&self) -> Result<()> {
         self.0.check_projection_deadline()
+    }
+}
+
+/// One photo member captured at the original native receive boundary. The
+/// opaque receipt keeps album identity and authorization bound to its metadata.
+pub struct PhotoAlbumMember {
+    receipt: SelectiveMediaReceipt,
+    descriptor: DeferredMediaDescriptor,
+    caption: String,
+}
+impl PhotoAlbumMember {
+    pub fn new(
+        receipt: SelectiveMediaReceipt,
+        descriptor: DeferredMediaDescriptor,
+        caption: String,
+    ) -> Result<Self> {
+        ensure!(
+            receipt.2.is_some()
+                && receipt.1 == DeferredMediaKind::Photo
+                && descriptor.kind() == DeferredMediaKind::Photo
+                && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account album member denied"
+        );
+        receipt.check_projection_deadline()?;
+        Ok(Self {
+            receipt,
+            descriptor,
+            caption,
+        })
+    }
+    pub fn album_id(&self) -> i64 {
+        self.receipt
+            .2
+            .expect("album receipt checked at construction")
+    }
+    pub fn message_id(&self) -> u64 {
+        self.receipt.0.message_id
+    }
+    pub fn download_limit(&self) -> u64 {
+        self.descriptor.download_limit()
+    }
+    pub fn is_current(&self) -> bool {
+        self.receipt.check_projection_deadline().is_ok()
+    }
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.album_id() == other.album_id()
+            && self.receipt.0.window.enrollment == other.receipt.0.window.enrollment
+            && self.receipt.0.window.authority == other.receipt.0.window.authority
     }
 }
 
@@ -1451,9 +1504,46 @@ pub(crate) enum LiveUserTextClaim {
     Denied,
 }
 
+enum PendingMedia {
+    Single(DeferredMediaDescriptor),
+    PhotoAlbum {
+        album_id: i64,
+        members: Vec<(MessageMeta, DeferredMediaDescriptor)>,
+    },
+}
+impl PendingMedia {
+    fn contains_deleted(&self, primary: u64, deleted: &[u64]) -> bool {
+        match self {
+            Self::Single(_) => deleted.contains(&primary),
+            Self::PhotoAlbum { members, .. } => members
+                .iter()
+                .any(|(meta, _)| deleted.contains(&meta.message_id)),
+        }
+    }
+    fn into_active(self, primary: u64) -> ActiveMedia {
+        let members = match self {
+            Self::Single(descriptor) => vec![(primary, descriptor)],
+            Self::PhotoAlbum { members, .. } => members
+                .into_iter()
+                .map(|(meta, descriptor)| (meta.message_id, descriptor))
+                .collect(),
+        }
+        .into_iter()
+        .map(|(message_id, descriptor)| ActiveMediaMember {
+            message_id,
+            descriptor,
+            stage: MediaStage::Ready,
+        })
+        .collect();
+        ActiveMedia {
+            members,
+            lifetime: CancellationToken::new(),
+        }
+    }
+}
 struct Pending {
     trusted_peer: Option<TrustedPeerProof>,
-    media: Option<DeferredMediaDescriptor>,
+    media: Option<PendingMedia>,
     captured: Authority,
     meta: MessageMeta,
     original: ChannelMessage,
@@ -1877,6 +1967,54 @@ struct State {
     seen_native_calls: HashSet<(i32, i64)>,
 }
 impl State {
+    fn prepare_pending_message(
+        &mut self,
+        window: SelectiveReceiveWindow,
+        meta: MessageMeta,
+        body: String,
+        deadline: Instant,
+        media: Option<PendingMedia>,
+    ) -> Result<ChannelMessage> {
+        let captured = window.authority;
+        ensure!(
+            self.pending.len() + self.active.len() < CAPACITY,
+            "account ingress capacity"
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        ensure!(
+            !self.pending.contains_key(&id) && !self.active.contains_key(&id),
+            "account receipt collision"
+        );
+        let mut msg = ChannelMessage::new(
+            id.clone(),
+            meta.sender_id.to_string(),
+            meta.chat_id.get().to_string(),
+            body,
+            KIND,
+            meta.sent_at_secs,
+        );
+        msg.channel_alias = Some(self.alias.clone());
+        msg.platform_sender_id = Some(meta.sender_id.to_string());
+        if let Some(group) = window.selected_group() {
+            msg.reply_target = group.target.reply_target();
+            msg.thread_ts = group.target.topic().map(|topic| topic.id().to_string());
+            msg.conversation_scope = ChannelConversationScope::ReplyTarget;
+            msg.explicitly_addressed = true;
+        }
+        self.pending.insert(
+            id,
+            Pending {
+                trusted_peer: window.trusted_peer,
+                media,
+                captured,
+                meta,
+                original: msg.clone(),
+                deadline,
+            },
+        );
+        Ok(msg)
+    }
+
     fn clear_voice_transcript(&mut self) {
         #[cfg(feature = "channel-speech-to-speech")]
         {
@@ -2153,9 +2291,13 @@ impl State {
                 a.bound
                     && !a.sent
                     && a.captured == key.captured
-                    && a.media
-                        .as_ref()
-                        .is_some_and(|m| m.descriptor == key.descriptor && m.stage == stage)
+                    && a.media.as_ref().is_some_and(|m| {
+                        m.members.iter().any(|member| {
+                            member.message_id == key.member_id
+                                && member.descriptor == key.descriptor
+                                && member.stage == stage
+                        })
+                    })
             })
     }
     fn advance_media(
@@ -2174,6 +2316,11 @@ impl State {
             .active
             .get_mut(&key.id)
             .and_then(|a| a.media.as_mut())
+            .and_then(|m| {
+                m.members
+                    .iter_mut()
+                    .find(|member| member.message_id == key.member_id)
+            })
             .ok_or_else(|| anyhow::Error::msg("account media receipt absent"))?;
         media.stage = to;
         Ok(())
@@ -4414,13 +4561,17 @@ impl TelegramAccountChannel {
                     return Ok(());
                 }
                 s.pending.retain(|_, pending| {
-                    pending.media.is_none() || !message_ids.contains(&pending.meta.message_id)
+                    pending.media.as_ref().is_none_or(|media| {
+                        !media.contains_deleted(pending.meta.message_id, &message_ids)
+                    })
                 });
                 s.active.retain(|_, active| {
-                    !active
-                        .media
-                        .as_ref()
-                        .is_some_and(|media| message_ids.contains(&media.message_id))
+                    !active.media.as_ref().is_some_and(|media| {
+                        media
+                            .members
+                            .iter()
+                            .any(|member| message_ids.contains(&member.message_id))
+                    })
                 });
                 for active in s.active.values_mut() {
                     let Some(draft) = active.draft.as_mut() else {
@@ -4607,7 +4758,21 @@ impl TelegramAccountChannel {
             "account media requires owner"
         );
         self.capture_selective_receive(window, message_id, sent_at_secs)
-            .map(|receipt| SelectiveMediaReceipt(receipt, kind))
+            .map(|receipt| SelectiveMediaReceipt(receipt, kind, None))
+    }
+    pub fn capture_selective_photo_album(
+        &self,
+        window: SelectiveReceiveWindow,
+        message_id: u64,
+        sent_at_secs: u64,
+        album_id: i64,
+    ) -> Result<SelectiveMediaReceipt> {
+        ensure!(
+            album_id != 0 && window.trusted_peer.is_none() && window.live_call.is_none(),
+            "account photo album owner required"
+        );
+        self.capture_selective_receive(window, message_id, sent_at_secs)
+            .map(|receipt| SelectiveMediaReceipt(receipt, DeferredMediaKind::Photo, Some(album_id)))
     }
     pub async fn submit_selective_media(
         &self,
@@ -4616,7 +4781,9 @@ impl TelegramAccountChannel {
         caption: String,
     ) -> Result<()> {
         ensure!(
-            receipt.1 == descriptor.kind() && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            receipt.2.is_none()
+                && receipt.1 == descriptor.kind()
+                && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account media caption denied"
         );
         let receipt = receipt.0;
@@ -4639,9 +4806,107 @@ impl TelegramAccountChannel {
                 caption
             },
         };
-        self.submit_selective(receipt, update, Some(descriptor))
+        self.submit_selective(receipt, update, Some(PendingMedia::Single(descriptor)))
             .await
     }
+    pub async fn submit_selective_photo_album(
+        &self,
+        mut members: Vec<PhotoAlbumMember>,
+    ) -> Result<()> {
+        ensure!(
+            (2..=10).contains(&members.len()),
+            "account photo album count denied"
+        );
+        members.sort_unstable_by_key(PhotoAlbumMember::message_id);
+        ensure!(
+            members
+                .windows(2)
+                .all(|pair| pair[0].message_id() != pair[1].message_id())
+                && members.iter().all(|member| members[0].same_scope(member))
+                && members
+                    .iter()
+                    .map(PhotoAlbumMember::download_limit)
+                    .sum::<u64>()
+                    <= MAX_DEFERRED_MEDIA_BYTES,
+            "account photo album scope or size denied"
+        );
+        let album_id = members[0].album_id();
+        let mut body = format!(
+            "[Photo album: {} observed photos; other members may be unavailable]",
+            members.len()
+        );
+        for member in &members {
+            if !member.caption.trim().is_empty() {
+                body.push('\n');
+                body.push_str(&member.caption);
+            }
+        }
+        ensure!(
+            body.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account photo album caption denied"
+        );
+        let msg = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                ensure!(s.route.is_some(), "account route absent");
+                let mut descriptors = Vec::with_capacity(members.len());
+                let mut deadline = now + TTL;
+                for member in &members {
+                    let receipt = &member.receipt.0;
+                    let now_secs = s.check_selective_window(&receipt.window)?;
+                    s.check_selective_meta(
+                        &receipt.window,
+                        receipt.message_id,
+                        receipt.sent_at_secs,
+                    )?;
+                    ensure!(
+                        receipt.window.trusted_peer.is_none() && receipt.window.live_call.is_none(),
+                        "account photo album owner required"
+                    );
+                    let meta = MessageMeta {
+                        chat_id: ChatId::from_private(receipt.window.enrollment.owner_chat_id)
+                            .ok_or_else(|| anyhow::Error::msg("invalid album owner chat ID"))?,
+                        sender_id: receipt.window.enrollment.owner_id,
+                        message_id: receipt.message_id,
+                        sent_at_secs: receipt.sent_at_secs,
+                        ordinary_private_human: true,
+                        safe_unforwarded_non_ephemeral: true,
+                    };
+                    s.gate
+                        .check_text_meta(receipt.window.authority, &meta, now_secs)
+                        .map_err(|_| anyhow::Error::msg("account photo album member denied"))?;
+                    deadline =
+                        deadline.min(receipt.window.received.checked_add(TTL).ok_or_else(
+                            || anyhow::Error::msg("account album deadline overflow"),
+                        )?);
+                    descriptors.push((meta, member.descriptor));
+                }
+                ensure!(now < deadline, "account photo album expired");
+                let meta = descriptors[0].0;
+                let window = members
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::Error::msg("account photo album absent"))?
+                    .receipt
+                    .0
+                    .window;
+                s.prepare_pending_message(
+                    window,
+                    meta,
+                    body,
+                    deadline,
+                    Some(PendingMedia::PhotoAlbum {
+                        album_id,
+                        members: descriptors,
+                    }),
+                )
+            })
+            .await?;
+        self.enqueue_prepared(msg).await
+    }
+
     pub async fn submit_selective_text(
         &self,
         receipt: SelectiveTextReceipt,
@@ -4654,7 +4919,7 @@ impl TelegramAccountChannel {
         &self,
         receipt: SelectiveTextReceipt,
         update: TextUpdate,
-        media: Option<DeferredMediaDescriptor>,
+        media: Option<PendingMedia>,
     ) -> Result<()> {
         ensure!(
             receipt.window.live_call.is_none()
@@ -4734,43 +4999,8 @@ impl TelegramAccountChannel {
                     }
                     return Ok(None);
                 }
-                ensure!(
-                    s.pending.len() + s.active.len() < CAPACITY,
-                    "account ingress capacity"
-                );
-                let id = uuid::Uuid::new_v4().to_string();
-                ensure!(
-                    !s.pending.contains_key(&id) && !s.active.contains_key(&id),
-                    "account receipt collision"
-                );
-                let mut msg = ChannelMessage::new(
-                    id.clone(),
-                    meta.sender_id.to_string(),
-                    meta.chat_id.get().to_string(),
-                    update.body,
-                    KIND,
-                    meta.sent_at_secs,
-                );
-                msg.channel_alias = Some(s.alias.clone());
-                msg.platform_sender_id = Some(meta.sender_id.to_string());
-                if let Some(group) = receipt.window.selected_group() {
-                    msg.reply_target = group.target.reply_target();
-                    msg.thread_ts = group.target.topic().map(|topic| topic.id().to_string());
-                    msg.conversation_scope = ChannelConversationScope::ReplyTarget;
-                    msg.explicitly_addressed = true;
-                }
-                s.pending.insert(
-                    id,
-                    Pending {
-                        trusted_peer: receipt.window.trusted_peer,
-                        media,
-                        captured,
-                        meta,
-                        original: msg.clone(),
-                        deadline,
-                    },
-                );
-                Ok(Some(msg))
+                s.prepare_pending_message(receipt.window, meta, update.body, deadline, media)
+                    .map(Some)
             })
             .await?;
         if let Some(msg) = msg {
@@ -6184,6 +6414,98 @@ impl TelegramAccountChannel {
             .send(attachment)
             .map_err(|_| anyhow::Error::msg("account media receiver lost"))
     }
+    async fn materialize_media_members(
+        &self,
+        msg: &ChannelMessage,
+        cancel: CancellationToken,
+        allow_album: bool,
+    ) -> Result<(Vec<MediaAttachment>, CancellationToken)> {
+        ensure!(!cancel.is_cancelled(), "account media cancelled");
+        let msg = msg.clone();
+        let cancel_key = cancel.clone();
+        let (keys, lifetime) = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let a = s
+                    .active
+                    .get_mut(&msg.id)
+                    .ok_or_else(|| anyhow::Error::msg("account media receipt absent"))?;
+                ensure!(
+                    a.bound
+                        && !a.sent
+                        && projection_matches(&a.original, &msg)
+                        && a.trusted_peer
+                            .as_ref()
+                            .is_none_or(TrustedPeerProof::current)
+                        && s.gate.check_chat(a.captured).is_ok(),
+                    "account media receipt denied"
+                );
+                let m = a
+                    .media
+                    .as_mut()
+                    .ok_or_else(|| anyhow::Error::msg("account media descriptor absent"))?;
+                ensure!(
+                    !m.members.is_empty()
+                        && (allow_album || m.members.len() == 1)
+                        && m.members
+                            .iter()
+                            .all(|member| member.stage == MediaStage::Ready),
+                    "account media already consumed or unsupported"
+                );
+                let deadline = a.deadline.min(now + MEDIA_TIMEOUT);
+                let lifetime = m.lifetime.clone();
+                let keys = m
+                    .members
+                    .iter_mut()
+                    .map(|member| {
+                        member.stage = MediaStage::Queued;
+                        MediaKey {
+                            id: msg.id.clone(),
+                            member_id: member.message_id,
+                            captured: a.captured,
+                            descriptor: member.descriptor,
+                            deadline,
+                            cancel: cancel_key.clone(),
+                            lifetime: lifetime.clone(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                Ok((keys, lifetime))
+            })
+            .await?;
+        let batch = keys.len() > 1;
+        let mut attachments = Vec::with_capacity(keys.len());
+        for key in keys {
+            let result = async {
+                ensure!(!self.worker.stop.is_cancelled() && !key.expired(), "account media reservation revoked");
+                let deadline = key.deadline;
+                let (completion, rx) = oneshot::channel();
+                self.media_tx.try_send(DeferredMediaOffer { key, completion })
+                    .map_err(|_| anyhow::Error::msg("account media queue unavailable"))?;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => anyhow::bail!("account media cancelled"),
+                    _ = lifetime.cancelled() => anyhow::bail!("account media revoked"),
+                    _ = self.worker.stop.cancelled() => anyhow::bail!("account media actor closed"),
+                    result = tokio::time::timeout_at(deadline.into(), rx) =>
+                        result.ok().and_then(|r| r.ok()).ok_or_else(|| anyhow::Error::msg("account media unavailable")),
+                }
+            }.await;
+            match result {
+                Ok(attachment) => attachments.push(attachment),
+                Err(error) => {
+                    if batch {
+                        lifetime.cancel();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok((attachments, lifetime))
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.worker.close().await
     }
@@ -6533,18 +6855,29 @@ impl Channel for TelegramAccountChannel {
                 if !original_matches(&p.original, &msg) || s.route.is_none() {
                     return Ok(false);
                 }
-                let admitted = match match &p.trusted_peer {
-                    Some(peer) => s.gate.admit_trusted_text(
+                let admitted = match match (&p.trusted_peer, &p.media) {
+                    (Some(peer), None) => s.gate.admit_trusted_text(
                         p.captured,
                         &p.meta,
                         unix_now()?,
                         msg.content.clone(),
                         peer,
                     ),
-                    None => {
+                    (None, Some(PendingMedia::PhotoAlbum { album_id, members })) => {
+                        let metas: Vec<_> = members.iter().map(|(meta, _)| *meta).collect();
+                        s.gate.admit_photo_album(
+                            p.captured,
+                            *album_id,
+                            &metas,
+                            unix_now()?,
+                            msg.content.clone(),
+                        )
+                    }
+                    (None, _) => {
                         s.gate
                             .admit_text(p.captured, &p.meta, unix_now()?, msg.content.clone())
                     }
+                    (Some(_), Some(_)) => Err(Denied::WrongPeer),
                 } {
                     Ok(a) => a,
                     Err(Denied::StoreUnknown) => {
@@ -6573,12 +6906,7 @@ impl Channel for TelegramAccountChannel {
                         trusted_lifetime,
                         control_prompt: None,
                         draft: None,
-                        media: p.media.map(|descriptor| ActiveMedia {
-                            message_id: p.meta.message_id,
-                            descriptor,
-                            stage: MediaStage::Ready,
-                            lifetime: CancellationToken::new(),
-                        }),
+                        media: p.media.map(|media| media.into_active(p.meta.message_id)),
                         captured: p.captured,
                         native_message_id: p.meta.message_id,
                         reaction_started: false,
@@ -6685,11 +7013,20 @@ impl Channel for TelegramAccountChannel {
                 Ok(match &a.media {
                     None => DeferredMediaStatus::None,
                     Some(m)
-                        if matches!(m.stage, MediaStage::Ready | MediaStage::Done) && !a.sent =>
+                        if !a.sent
+                            && !m.members.is_empty()
+                            && (m
+                                .members
+                                .iter()
+                                .all(|member| member.stage == MediaStage::Ready)
+                                || m.members
+                                    .iter()
+                                    .all(|member| member.stage == MediaStage::Done)) =>
                     {
+                        let descriptor = m.members[0].descriptor;
                         DeferredMediaStatus::Ready {
-                            kind: m.descriptor.kind(),
-                            duration_secs: m.descriptor.duration_secs,
+                            kind: descriptor.kind(),
+                            duration_secs: descriptor.duration_secs,
                         }
                     }
                     Some(_) => DeferredMediaStatus::Blocked,
@@ -6731,65 +7068,22 @@ impl Channel for TelegramAccountChannel {
         msg: &ChannelMessage,
         cancel: CancellationToken,
     ) -> Result<(MediaAttachment, CancellationToken)> {
-        ensure!(!cancel.is_cancelled(), "account media cancelled");
-        let msg = msg.clone();
-        let cancel_key = cancel.clone();
-        let key = self
-            .worker
-            .call_before_native_handoff(move |s| {
-                let now = Instant::now();
-                s.expire(now);
-                let a = s
-                    .active
-                    .get_mut(&msg.id)
-                    .ok_or_else(|| anyhow::Error::msg("account media receipt absent"))?;
-                ensure!(
-                    a.bound
-                        && !a.sent
-                        && projection_matches(&a.original, &msg)
-                        && a.trusted_peer
-                            .as_ref()
-                            .is_none_or(TrustedPeerProof::current)
-                        && s.gate.check_chat(a.captured).is_ok(),
-                    "account media receipt denied"
-                );
-                let m = a
-                    .media
-                    .as_mut()
-                    .ok_or_else(|| anyhow::Error::msg("account media descriptor absent"))?;
-                ensure!(
-                    m.stage == MediaStage::Ready,
-                    "account media already consumed"
-                );
-                m.stage = MediaStage::Queued;
-                Ok(MediaKey {
-                    id: msg.id,
-                    captured: a.captured,
-                    descriptor: m.descriptor,
-                    deadline: a.deadline.min(now + MEDIA_TIMEOUT),
-                    cancel: cancel_key,
-                    lifetime: m.lifetime.clone(),
-                })
-            })
-            .await?;
-        ensure!(
-            !self.worker.stop.is_cancelled() && !key.expired(),
-            "account media reservation revoked"
-        );
-        let deadline = key.deadline;
-        let lifetime = key.lifetime.clone();
-        let (completion, rx) = oneshot::channel();
-        self.media_tx
-            .try_send(DeferredMediaOffer { key, completion })
-            .map_err(|_| anyhow::Error::msg("account media queue unavailable"))?;
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => anyhow::bail!("account media cancelled"),
-            _ = lifetime.cancelled() => anyhow::bail!("account media revoked"),
-            _ = self.worker.stop.cancelled() => anyhow::bail!("account media actor closed"),
-            result = tokio::time::timeout_at(deadline.into(), rx) =>
-                result.ok().and_then(|r| r.ok()).map(|data| (data, lifetime.clone())).ok_or_else(|| anyhow::Error::msg("account media unavailable")),
-        }
+        let (mut attachments, lifetime) =
+            self.materialize_media_members(msg, cancel, false).await?;
+        Ok((
+            attachments
+                .pop()
+                .ok_or_else(|| anyhow::Error::msg("account media absent"))?,
+            lifetime,
+        ))
+    }
+
+    async fn materialize_inbound_media_batch(
+        &self,
+        msg: &ChannelMessage,
+        cancel: CancellationToken,
+    ) -> Result<(Vec<MediaAttachment>, CancellationToken)> {
+        self.materialize_media_members(msg, cancel, true).await
     }
 
     async fn inbound_runtime_bound(
